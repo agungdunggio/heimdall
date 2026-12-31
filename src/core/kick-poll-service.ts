@@ -555,6 +555,9 @@ export class KickPollService {
    * Resolves an active kick poll exactly once with fresh I2 admin/owner re-verification.
    */
   async resolvePoll(pollId: string, now = this.now()): Promise<void> {
+    if (this.stopped) {
+      return;
+    }
     if (this.inFlightPollIds.has(pollId)) {
       return;
     }
@@ -732,6 +735,40 @@ export class KickPollService {
         }
 
         case 'kick': {
+          let result: 'removed' | 'already_left';
+          try {
+            result = await this.deps.channel.removeGroupParticipant(
+              cleanGroupJid,
+              poll.targetJid,
+              targetAliases
+            );
+          } catch (err) {
+            const errName = err instanceof Error ? err.name : 'Error';
+            this.deps.logger.error(
+              { errName, groupId: groupConfig.id, pollId: poll.id },
+              'Failed to remove participant after kick poll passed'
+            );
+            await this.deps.repo.markKickPollError(poll.id, now);
+            await this.deps.repo.recordModerationEvent({
+              groupId: poll.groupId,
+              messageId: eventMessageId,
+              senderJid: poll.targetJid,
+              ruleMatched: 'kick_poll',
+              action: 'kick_poll_failed',
+              applyStrike: false,
+              payloadSummary: `kick_poll result=failed err=${errName} votes=${decision.kickVotes}-${decision.keepVotes}`,
+              createdAt: now,
+            });
+            await this.sendGroupMessageSafe(
+              cleanGroupJid,
+              `Voting selesai (${decision.kickVotes} ${KICK_POLL_OPTION_KICK} vs ${decision.keepVotes} ${KICK_POLL_OPTION_KEEP}), namun gagal mengeluarkan anggota. Pastikan bot masih menjadi admin.`
+            );
+            await this.deps.alertNotifier.notify(
+              `[Heimdall KICK FAILED] Group: ${groupConfig.displayName} | Error: ${errName} | Votes: ${decision.kickVotes}-${decision.keepVotes}`
+            );
+            return;
+          }
+
           if (decision.deleteOriginalVideo && poll.targetMessageId) {
             const cleanParticipant = poll.targetMessageParticipant
               ? stripDeviceSuffix(poll.targetMessageParticipant)
@@ -752,54 +789,24 @@ export class KickPollService {
             }
           }
 
-          try {
-            const result = await this.deps.channel.removeGroupParticipant(
-              cleanGroupJid,
-              poll.targetJid,
-              targetAliases
-            );
-            await this.deps.repo.recordModerationEvent({
-              groupId: poll.groupId,
-              messageId: eventMessageId,
-              senderJid: poll.targetJid,
-              ruleMatched: 'kick_poll',
-              action: 'kicked',
-              applyStrike: false,
-              payloadSummary: `kick_poll result=${result} votes=${decision.kickVotes}-${decision.keepVotes}`,
-              createdAt: now,
-            });
-            const text =
-              result === 'removed'
-                ? `Voting selesai (${decision.kickVotes} ${KICK_POLL_OPTION_KICK} vs ${decision.keepVotes} ${KICK_POLL_OPTION_KEEP}). Anggota telah dikeluarkan dari grup.`
-                : `Voting selesai (${decision.kickVotes} ${KICK_POLL_OPTION_KICK} vs ${decision.keepVotes} ${KICK_POLL_OPTION_KEEP}). Anggota sudah tidak berada di grup.`;
-            await this.sendGroupMessageSafe(cleanGroupJid, text);
-            await this.deps.alertNotifier.notify(
-              `[Heimdall KICKED] Group: ${groupConfig.displayName} | Result: ${result} | Votes: ${decision.kickVotes}-${decision.keepVotes}`
-            );
-          } catch (err) {
-            const errName = err instanceof Error ? err.name : 'Error';
-            this.deps.logger.error(
-              { errName, groupId: groupConfig.id, pollId: poll.id },
-              'Failed to remove participant after kick poll passed'
-            );
-            await this.deps.repo.recordModerationEvent({
-              groupId: poll.groupId,
-              messageId: eventMessageId,
-              senderJid: poll.targetJid,
-              ruleMatched: 'kick_poll',
-              action: 'kick_poll_failed',
-              applyStrike: false,
-              payloadSummary: `kick_poll result=failed err=${errName} votes=${decision.kickVotes}-${decision.keepVotes}`,
-              createdAt: now,
-            });
-            await this.sendGroupMessageSafe(
-              cleanGroupJid,
-              `Voting selesai (${decision.kickVotes} ${KICK_POLL_OPTION_KICK} vs ${decision.keepVotes} ${KICK_POLL_OPTION_KEEP}), namun gagal mengeluarkan anggota. Pastikan bot masih menjadi admin.`
-            );
-            await this.deps.alertNotifier.notify(
-              `[Heimdall KICK FAILED] Group: ${groupConfig.displayName} | Error: ${errName} | Votes: ${decision.kickVotes}-${decision.keepVotes}`
-            );
-          }
+          await this.deps.repo.recordModerationEvent({
+            groupId: poll.groupId,
+            messageId: eventMessageId,
+            senderJid: poll.targetJid,
+            ruleMatched: 'kick_poll',
+            action: 'kicked',
+            applyStrike: false,
+            payloadSummary: `kick_poll result=${result} votes=${decision.kickVotes}-${decision.keepVotes}`,
+            createdAt: now,
+          });
+          const text =
+            result === 'removed'
+              ? `Voting selesai (${decision.kickVotes} ${KICK_POLL_OPTION_KICK} vs ${decision.keepVotes} ${KICK_POLL_OPTION_KEEP}). Anggota telah dikeluarkan dari grup.`
+              : `Voting selesai (${decision.kickVotes} ${KICK_POLL_OPTION_KICK} vs ${decision.keepVotes} ${KICK_POLL_OPTION_KEEP}). Anggota sudah tidak berada di grup.`;
+          await this.sendGroupMessageSafe(cleanGroupJid, text);
+          await this.deps.alertNotifier.notify(
+            `[Heimdall KICKED] Group: ${groupConfig.displayName} | Result: ${result} | Votes: ${decision.kickVotes}-${decision.keepVotes}`
+          );
           return;
         }
       }
@@ -812,6 +819,9 @@ export class KickPollService {
   }
 
   private schedulePollResolution(pollId: string, expiresAt: number, now = this.now()): void {
+    if (this.stopped) {
+      return;
+    }
     const existing = this.activeTimers.get(pollId);
     if (existing) {
       clearTimeout(existing);
@@ -860,13 +870,19 @@ export class KickPollService {
 
   /**
    * Restores timers for active polls persisted in SQLite and resolves any already expired.
+   * Idempotent across reconnects.
    */
   async recoverActivePolls(now = this.now()): Promise<void> {
+    if (this.stopped) {
+      return;
+    }
     const activePolls = await this.deps.repo.listActiveKickPolls();
     for (const poll of activePolls) {
+      if (this.stopped) return;
+      if (this.inFlightPollIds.has(poll.id)) continue;
       if (poll.expiresAt <= now) {
         await this.resolvePoll(poll.id, now);
-      } else {
+      } else if (!this.activeTimers.has(poll.id)) {
         this.schedulePollResolution(poll.id, poll.expiresAt, now);
       }
     }

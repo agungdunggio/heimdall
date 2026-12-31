@@ -91,6 +91,7 @@ export class GuardOrchestrator {
             onPollVote: (event) => this.deps.kickPoll!.handlePollVote(event),
             getPollMessageSecret: (pollMessageId) =>
               this.deps.repo.getKickPollSecret(pollMessageId),
+            onConnectionOpen: () => this.deps.kickPoll!.recoverActivePolls(),
           }
         : {}),
     });

@@ -836,4 +836,118 @@ describe('KickPollService end-to-end via GuardOrchestrator', () => {
     expect(kickRateLimiter.getCount(groupConfig.groupJid, t0 + 181_000)).toBe(0);
     kickPoll.stop();
   });
+
+  it('marks poll error and skips video deletion when removeGroupParticipant throws (M2, Low #4)', async () => {
+    handle = await createDatabase(':memory:');
+    const repo = new GuardRepository(handle.db);
+    await repo.upsertGroup(groupConfig);
+    const control = new ControlService(repo, false, [groupConfig]);
+    const mock = makeMockChannel(readyAdmins);
+    mock.removeGroupParticipant.mockRejectedValueOnce(new Error('Participant removal failed with status 403'));
+    const notify = vi.fn().mockResolvedValue(undefined);
+    const t0 = 6_000_000;
+
+    const kickPoll = new KickPollService({
+      logger: pino({ level: 'silent' }),
+      repo,
+      channel: mock.channel,
+      control,
+      groupConfigs: [groupConfig],
+      alertNotifier: { notify },
+      now: () => t0,
+    });
+
+    await repo.createKickPoll({
+      id: 'poll-remove-fail',
+      groupId: groupConfig.id,
+      groupJid: groupConfig.groupJid,
+      targetJid,
+      targetAliases: [targetLid, targetJid],
+      targetMessageId: 'vid-remove-fail',
+      targetMessageParticipant: targetLid,
+      pollMessageSecret: new Uint8Array(32).fill(6),
+      kickOptionHash: kickHash,
+      keepOptionHash: keepHash,
+      expiresAt: t0 + 180_000,
+      createdAt: t0,
+    });
+    for (let i = 0; i < 5; i += 1) {
+      await repo.upsertKickPollVote({
+        pollId: 'poll-remove-fail',
+        voterJid: `628000000007${i}@s.whatsapp.net`,
+        choice: 'kick',
+        senderTimestampMs: t0 + i,
+      });
+    }
+
+    await kickPoll.resolvePoll('poll-remove-fail', t0 + 181_000);
+
+    expect(mock.removeGroupParticipant).toHaveBeenCalledTimes(1);
+    expect(mock.deleteMessage).not.toHaveBeenCalled();
+    expect((await repo.getKickPollById('poll-remove-fail'))?.status).toBe('error');
+    expect(await repo.getKickPollSecret('poll-remove-fail')).toBeUndefined();
+    const events = await repo.getRecentEvents(5);
+    expect(events.find((e) => e.messageId === 'kick_poll:poll-remove-fail')?.action).toBe(
+      'kick_poll_failed'
+    );
+    expect(await repo.getMemberStrike(groupConfig.id, targetJid)).toBeUndefined();
+    expect(notify).toHaveBeenCalledWith(expect.stringContaining('[Heimdall KICK FAILED]'));
+    kickPoll.stop();
+  });
+
+  it('wires onConnectionOpen to idempotent recoverActivePolls and guards resolvePoll after stop (Low #6, #8)', async () => {
+    handle = await createDatabase(':memory:');
+    const repo = new GuardRepository(handle.db);
+    await repo.upsertGroup(groupConfig);
+    const control = new ControlService(repo, false, [groupConfig]);
+    const mock = makeMockChannel(readyAdmins);
+    const t0 = 7_000_000;
+
+    const kickPoll = new KickPollService({
+      logger: pino({ level: 'silent' }),
+      repo,
+      channel: mock.channel,
+      control,
+      groupConfigs: [groupConfig],
+      alertNotifier: { notify: vi.fn().mockResolvedValue(undefined) },
+      now: () => t0,
+    });
+    const orchestrator = new GuardOrchestrator({
+      logger: pino({ level: 'silent' }),
+      repo,
+      channel: mock.channel,
+      control,
+      rateLimiter: new SlidingWindowRateLimiter(5),
+      groupConfigs: [groupConfig],
+      alertNotifier: { notify: vi.fn().mockResolvedValue(undefined) },
+      kickPoll,
+    });
+    orchestrator.register();
+
+    await repo.createKickPoll({
+      id: 'poll-future',
+      groupId: groupConfig.id,
+      groupJid: groupConfig.groupJid,
+      targetJid,
+      targetAliases: [targetLid, targetJid],
+      targetMessageId: 'vid-future',
+      targetMessageParticipant: targetLid,
+      pollMessageSecret: new Uint8Array(32).fill(7),
+      kickOptionHash: kickHash,
+      keepOptionHash: keepHash,
+      expiresAt: t0 + 60_000,
+      createdAt: t0,
+    });
+
+    // Calling onConnectionOpen twice keeps recovery idempotent.
+    await mock.getHandlers().onConnectionOpen?.();
+    await mock.getHandlers().onConnectionOpen?.();
+    expect((await repo.getKickPollById('poll-future'))?.status).toBe('active');
+
+    // After stop(), resolvePoll is a no-op.
+    kickPoll.stop();
+    await kickPoll.resolvePoll('poll-future', t0 + 61_000);
+    expect((await repo.getKickPollById('poll-future'))?.status).toBe('active');
+    expect(mock.removeGroupParticipant).not.toHaveBeenCalled();
+  });
 });

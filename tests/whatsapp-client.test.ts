@@ -773,6 +773,7 @@ describe('WhatsAppGroupAdapter (I1, I2, I3, I4)', () => {
     expect(sock.groupParticipantsUpdate).not.toHaveBeenCalled();
 
     // Regular member matched by PN removes using fresh participant.id (LID).
+    sock.groupParticipantsUpdate.mockResolvedValueOnce([{ jid: '333444@lid', status: '200' }]);
     expect(
       await adapter.removeGroupParticipant(WHITELISTED_GROUP, '6280000000055@s.whatsapp.net')
     ).toBe('removed');
@@ -781,6 +782,18 @@ describe('WhatsAppGroupAdapter (I1, I2, I3, I4)', () => {
       ['333444@lid'],
       'remove'
     );
+
+    // Status '404' maps to already_left.
+    sock.groupParticipantsUpdate.mockResolvedValueOnce([{ jid: '333444@lid', status: '404' }]);
+    expect(
+      await adapter.removeGroupParticipant(WHITELISTED_GROUP, '6280000000055@s.whatsapp.net')
+    ).toBe('already_left');
+
+    // Status '403' throws sanitized error without raw JID.
+    sock.groupParticipantsUpdate.mockResolvedValueOnce([{ jid: '333444@lid', status: '403' }]);
+    await expect(
+      adapter.removeGroupParticipant(WHITELISTED_GROUP, '6280000000055@s.whatsapp.net')
+    ).rejects.toThrow('Participant removal failed with status 403');
   });
 
   it('wires makeWASocket getMessage to getPollMessageSecret for whitelisted groups only', async () => {
@@ -816,6 +829,14 @@ describe('WhatsAppGroupAdapter (I1, I2, I3, I4)', () => {
       const socketConfig = baileysMocks.makeWASocket.mock.calls[0]?.[0];
       expect(socketConfig?.getMessage).toBeDefined();
 
+      // Missing remoteJid fails closed without calling repo.
+      const missingRemoteResult = await socketConfig!.getMessage!({
+        id: 'poll-1',
+        fromMe: true,
+      });
+      expect(missingRemoteResult).toBeUndefined();
+      expect(getPollMessageSecret).not.toHaveBeenCalled();
+
       // Non-whitelisted group returns undefined without calling repo.
       const otherResult = await socketConfig!.getMessage!({
         remoteJid: OTHER_GROUP,
@@ -840,5 +861,68 @@ describe('WhatsAppGroupAdapter (I1, I2, I3, I4)', () => {
       baileysMocks.useMultiFileAuthState.mockReset();
       baileysMocks.fetchLatestBaileysVersion.mockReset();
     }
+  });
+
+  it('skips malformed pollUpdate entries without aborting the batch', async () => {
+    const adapter = new WhatsAppGroupAdapter({
+      authDir: './data/test-auth',
+      whitelistedGroupJids: [WHITELISTED_GROUP],
+      logger: pino({ level: 'silent' }),
+    });
+    const sock = createMockSocket();
+    adapter.attachSocketForTest(sock, [OWN_PN]);
+
+    const onPollVote = vi.fn();
+    adapter.setHandlers({ onPollVote });
+
+    const optionBytes = new Uint8Array([9, 8, 7]);
+    await adapter.handleMessagesUpdate([
+      {
+        key: { remoteJid: WHITELISTED_GROUP, id: 'poll-batch', fromMe: true },
+        update: {
+          pollUpdates: [
+            {
+              pollUpdateMessageKey: {
+                remoteJid: WHITELISTED_GROUP,
+                id: 'v-bad',
+                fromMe: false,
+                participant: '6280000000081@s.whatsapp.net',
+              },
+              vote: { selectedOptions: 'not-an-array' as unknown as Uint8Array[] },
+              senderTimestampMs: 1000,
+            },
+            {
+              pollUpdateMessageKey: {
+                remoteJid: WHITELISTED_GROUP,
+                id: 'v-good',
+                fromMe: false,
+                participant: '6280000000082@s.whatsapp.net',
+              },
+              vote: { selectedOptions: [optionBytes] },
+              senderTimestampMs: 1001,
+            },
+          ],
+        },
+      },
+    ]);
+
+    expect(onPollVote).toHaveBeenCalledTimes(1);
+    expect(onPollVote.mock.calls[0]?.[0]?.voterJid).toBe('6280000000082@s.whatsapp.net');
+  });
+
+  it('invokes onConnectionOpen handler non-fatally when WhatsApp connects', async () => {
+    const adapter = new WhatsAppGroupAdapter({
+      authDir: './data/test-auth',
+      whitelistedGroupJids: [WHITELISTED_GROUP],
+      logger: pino({ level: 'silent' }),
+    });
+    const onConnectionOpen = vi.fn().mockRejectedValueOnce(new Error('boom'));
+    adapter.setHandlers({ onConnectionOpen });
+
+    expect(() =>
+      adapter.handleConnectionOpen({ id: '6280000000000:1@s.whatsapp.net' })
+    ).not.toThrow();
+    await new Promise((r) => setTimeout(r, 10));
+    expect(onConnectionOpen).toHaveBeenCalledTimes(1);
   });
 });

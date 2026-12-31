@@ -88,7 +88,6 @@ export async function startHeimdall(): Promise<void> {
 
   orchestrator.register();
   await channel.start();
-  await kickPoll.recoverActivePolls();
 
   logger.info(
     {

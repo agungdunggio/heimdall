@@ -453,4 +453,15 @@ export class GuardRepository {
 
     return updated.length > 0;
   }
+
+  async markKickPollError(pollId: string, resolvedAt?: number): Promise<void> {
+    await this.db
+      .update(kickPolls)
+      .set({
+        status: 'error',
+        pollMessageSecretB64: '',
+        resolvedAt: resolvedAt ?? Date.now(),
+      })
+      .where(and(eq(kickPolls.id, pollId), eq(kickPolls.status, 'kicked')));
+  }
 }

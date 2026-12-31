@@ -130,6 +130,7 @@ export interface GroupChannelHandlers {
   onSelfCommand?: (event: SelfCommandEvent) => void | Promise<void>;
   onPollVote?: (event: IncomingPollVoteEvent) => void | Promise<void>;
   getPollMessageSecret?: (pollMessageId: string) => Promise<Uint8Array | undefined>;
+  onConnectionOpen?: () => void | Promise<void>;
 }
 
 export interface GroupChannelAdapter {

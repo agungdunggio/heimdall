@@ -191,6 +191,17 @@ export class WhatsAppGroupAdapter implements GroupChannelAdapter {
       { whitelistedGroups: this.whitelistedGroupJidSet.size, ownJids: [...this.ownJids] },
       'WhatsApp connected; Heimdall group guard active.'
     );
+    if (this.handlers.onConnectionOpen) {
+      Promise.resolve()
+        .then(() => this.handlers.onConnectionOpen?.())
+        .catch((err) => {
+          const errName = err instanceof Error ? err.name : 'Error';
+          this.options.logger.warn(
+            { errName },
+            'Error in onConnectionOpen handler'
+          );
+        });
+    }
   }
 
   async getGroupAdmins(groupJid: string, now = Date.now()): Promise<GroupAdminSnapshot> {
@@ -467,8 +478,34 @@ export class WhatsAppGroupAdapter implements GroupChannelAdapter {
       return 'already_left';
     }
 
-    await this.sock.groupParticipantsUpdate(cleanGroupJid, [matchedParticipantId], 'remove');
+    const updateResult = await this.sock.groupParticipantsUpdate(
+      cleanGroupJid,
+      [matchedParticipantId],
+      'remove'
+    );
     this.invalidateGroupAdminCache(cleanGroupJid);
+
+    if (Array.isArray(updateResult) && updateResult.length > 0) {
+      const normalizedTargetId = stripDeviceSuffix(matchedParticipantId);
+      const entry =
+        updateResult.find((item) => {
+          const jid = typeof item?.jid === 'string' ? stripDeviceSuffix(item.jid) : '';
+          return jid === normalizedTargetId;
+        }) ?? updateResult[0];
+      const rawStatus =
+        entry && entry.status !== undefined && entry.status !== null
+          ? String(entry.status).trim()
+          : '';
+      if (rawStatus === '' || rawStatus === '200') {
+        return 'removed';
+      }
+      if (rawStatus === '404') {
+        return 'already_left';
+      }
+      const safeStatus = rawStatus.replace(/[^0-9a-zA-Z_-]/g, '').slice(0, 16) || 'unknown';
+      throw new Error(`Participant removal failed with status ${safeStatus}`);
+    }
+
     return 'removed';
   }
 
@@ -524,11 +561,11 @@ export class WhatsAppGroupAdapter implements GroupChannelAdapter {
       getMessage: async (key) => {
         const id = key?.id;
         if (!id || !this.handlers.getPollMessageSecret) return undefined;
-        if (key.remoteJid) {
-          const cleanRemote = stripDeviceSuffix(key.remoteJid);
-          if (!isGroupJid(cleanRemote) || !this.whitelistedGroupJidSet.has(cleanRemote)) {
-            return undefined;
-          }
+        // I1 fail-closed: require a whitelisted @g.us remoteJid before returning any poll secret.
+        if (!key.remoteJid) return undefined;
+        const cleanRemote = stripDeviceSuffix(key.remoteJid);
+        if (!isGroupJid(cleanRemote) || !this.whitelistedGroupJidSet.has(cleanRemote)) {
+          return undefined;
         }
         const secret = await this.handlers.getPollMessageSecret(id);
         if (!secret || secret.length === 0) return undefined;
@@ -747,7 +784,10 @@ export class WhatsAppGroupAdapter implements GroupChannelAdapter {
         if (rawVoterAlt) aliasSet.add(stripDeviceSuffix(rawVoterAlt));
         const voterAliases = [...aliasSet];
 
-        const rawSelected = pollUpdate?.vote?.selectedOptions ?? [];
+        const rawSelected = pollUpdate?.vote?.selectedOptions;
+        if (!Array.isArray(rawSelected)) {
+          continue;
+        }
         const selectedOptionHashes = rawSelected
           .filter((opt): opt is Uint8Array => opt instanceof Uint8Array && opt.length > 0)
           .map((opt) => Buffer.from(opt).toString('base64'));
