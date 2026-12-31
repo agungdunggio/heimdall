@@ -1,11 +1,109 @@
 import type { WAMessage } from '@whiskeysockets/baileys';
-import type { InspectedPayload, ViewOnceMediaKind } from '../types.js';
+import type { InspectedPayload, QuotedMediaContext, ViewOnceMediaKind } from '../types.js';
+import { stripDeviceSuffix } from './jid.js';
 
 type RawMessageContent = NonNullable<WAMessage['message']>;
 
 const PROTOCOL_REVOKE_TYPE = 0;
 const MAX_UNWRAP_DEPTH = 5;
+const MAX_MENTIONED_JIDS = 20;
 const AUDIO_FIELD_PATTERN = /audio|sound|voice/i;
+
+const CONTEXT_INFO_FIELDS = [
+  'extendedTextMessage',
+  'imageMessage',
+  'videoMessage',
+  'audioMessage',
+  'ptvMessage',
+  'documentMessage',
+  'stickerMessage',
+  'stickerPackMessage',
+  'contactMessage',
+  'contactsArrayMessage',
+  'locationMessage',
+  'liveLocationMessage',
+  'buttonsResponseMessage',
+  'listResponseMessage',
+  'templateButtonReplyMessage',
+  'interactiveResponseMessage',
+  'pollCreationMessage',
+  'pollCreationMessageV2',
+  'pollCreationMessageV3',
+] as const;
+
+interface RawContextInfo {
+  stanzaId?: string | null;
+  participant?: string | null;
+  mentionedJid?: Array<string | null | undefined> | null;
+  quotedMessage?: WAMessage['message'] | null;
+}
+
+function extractContextInfo(content?: RawMessageContent): RawContextInfo | undefined {
+  if (!content || typeof content !== 'object') return undefined;
+  for (const field of CONTEXT_INFO_FIELDS) {
+    const sub = (content as Record<string, unknown>)[field];
+    if (sub && typeof sub === 'object') {
+      const ctx = (sub as { contextInfo?: RawContextInfo | null }).contextInfo;
+      if (ctx && typeof ctx === 'object') {
+        return ctx;
+      }
+    }
+  }
+  return undefined;
+}
+
+function extractMentionedJids(ctx?: RawContextInfo): string[] | undefined {
+  if (!ctx || !Array.isArray(ctx.mentionedJid)) return undefined;
+  const deduped = new Set<string>();
+  for (const raw of ctx.mentionedJid) {
+    if (typeof raw !== 'string') continue;
+    const clean = stripDeviceSuffix(raw);
+    if (clean && clean.includes('@')) {
+      deduped.add(clean);
+      if (deduped.size >= MAX_MENTIONED_JIDS) break;
+    }
+  }
+  return deduped.size > 0 ? [...deduped] : undefined;
+}
+
+function extractQuotedContext(ctx?: RawContextInfo): QuotedMediaContext | undefined {
+  if (!ctx || typeof ctx.stanzaId !== 'string') return undefined;
+  const stanzaId = ctx.stanzaId.trim();
+  if (!stanzaId) return undefined;
+
+  const participant =
+    typeof ctx.participant === 'string' && ctx.participant.trim().length > 0
+      ? stripDeviceSuffix(ctx.participant)
+      : undefined;
+
+  const { content: quotedContent, isViewOnceWrapper } = unwrapMessageWithMeta(ctx.quotedMessage);
+  const detectedViewOnce = detectViewOnceMedia(ctx.quotedMessage);
+  const isViewOnce = Boolean(detectedViewOnce || isViewOnceWrapper);
+
+  let kind: QuotedMediaContext['kind'] = 'other';
+  let isGifPlayback = false;
+
+  if (quotedContent?.videoMessage) {
+    kind = 'video';
+    isGifPlayback = Boolean(quotedContent.videoMessage.gifPlayback);
+  } else if (quotedContent?.ptvMessage) {
+    kind = 'video';
+  } else if (quotedContent?.audioMessage) {
+    kind = 'audio';
+  } else if (detectedViewOnce === 'video') {
+    kind = 'video';
+  } else if (detectedViewOnce === 'audio') {
+    kind = 'audio';
+  }
+
+  return {
+    stanzaId,
+    ...(participant ? { participant } : {}),
+    kind,
+    isGifPlayback,
+    isViewOnce,
+  };
+}
 
 export interface UnwrappedMessageMeta {
   content?: RawMessageContent;
@@ -234,11 +332,17 @@ export function inspectWhatsAppMessage(
             .sort()
         : [];
 
+    const contextInfo = extractContextInfo(content);
+    const mentionedJids = extractMentionedJids(contextInfo);
+    const quotedContext = extractQuotedContext(contextInfo);
+
     const base: InspectedPayload = {
       ...emptyPayload(wrapperChain),
       topLevelKeys,
       viewOnceMedia,
       isViewOnce: Boolean(viewOnceMedia),
+      ...(mentionedJids ? { mentionedJids } : {}),
+      ...(quotedContext ? { quotedContext } : {}),
     };
 
     if (content?.protocolMessage) {
@@ -250,6 +354,8 @@ export function inspectWhatsAppMessage(
           kind: 'protocol_revoke',
           isProtocolRevoke: true,
           protocolRevokeTargetId: content.protocolMessage.key?.id ?? undefined,
+          mentionedJids: undefined,
+          quotedContext: undefined,
         };
       }
     }

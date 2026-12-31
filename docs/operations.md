@@ -40,7 +40,31 @@ When enabling Heimdall in a new group or investigating new prank audio/sticker f
 3. Confirm View Once and prank media detections match expectations via `dry_run` alerts.
 4. Disable audit mode when ready: `!guard audit off` (and `!guard dryrun <group> off`).
 
-## 4. Running 24/7 with Docker Compose
+## 4. Community Kick-Poll (Prank Video/Audio)
+
+Members can trigger a moderated community vote on an ordinary (non-GIF, non-View Once) video or audio message:
+
+1. **Report:** Reply to the offending video/audio message and mention `@Heimdall` (the bot account).
+2. **Threshold:** By default, **2 distinct non-admin reporters** or **1 group admin/owner** immediately opens a native single-choice WhatsApp poll (`Keluarkan` / `Pertahankan`).
+3. **Voting window:** The poll stays open for **3 minutes** (`180` seconds). Bot votes, `fromMe`, and target self-votes are ignored.
+4. **Outcome:** Removal requires **at least 5 total votes** (`minTotalVotes`) and strictly **`Keluarkan > Pertahankan`**. Ties or under-quorum polls keep the member in the group.
+5. **Enforcement:** When a poll passes (and neither global `AUDIT_MODE` nor group `dryRun` is active), Heimdall optionally deletes the offending video (`deleteVideoOnKick`), re-verifies fresh group admin metadata (`I2`), removes the participant, records a `kicked` moderation event (`applyStrike: false`), and sends a sanitized owner alert. Active polls persist in SQLite and recover timers automatically across restarts; `poll_message_secret_b64` is cleared on resolution.
+
+### `kickPoll` Configuration Options (`config/groups.json`)
+
+| Key | Default | Range | Description |
+| :--- | :--- | :--- | :--- |
+| `enabled` | `true` | boolean | Enables/disables kick-poll triggers and execution for the group. |
+| `minReporters` | `2` | `1`–`10` | Distinct reporters needed to open a poll. |
+| `adminSingleTrigger` | `true` | boolean | Allows a single group admin/owner mention to open a poll immediately. |
+| `durationSeconds` | `180` | `30`–`1800` | Voting window duration in seconds. |
+| `minTotalVotes` | `5` | `1`–`100` | Minimum valid votes required before removal can occur. |
+| `maxMessageAgeSeconds` | `900` | `60`–`86400` | Maximum age of a cached target video/audio eligible for reporting. |
+| `maxKicksPerHour` | `3` | `1`–`20` | Hourly per-group kick rate limit (`I3`). |
+| `reporterCooldownSeconds` | `900` | `0`–`86400` | Cooldown between non-admin reports per group. |
+| `deleteVideoOnKick` | `true` | boolean | Attempts to delete the reported video/audio when a kick poll passes. |
+
+## 5. Running 24/7 with Docker Compose
 
 Stop any local `pnpm dev` instance first so two processes never share `./data/auth`:
 
@@ -64,7 +88,7 @@ chmod 700 data data/auth
 
 For 24/7 production, keep `REVOKE_RATE_LIMIT_PER_MIN` within a conservative range (`10`–`40`) to prevent runaway revoke loops or WhatsApp throttling (`I3`).
 
-## 5. 24/7 Hosting Options
+## 6. 24/7 Hosting Options
 
 Because Heimdall only runs a lightweight Node.js 22 Baileys socket and local SQLite (no headless browser, no GPU), it fits comfortably inside **512 MB RAM**:
 
@@ -75,7 +99,7 @@ Because Heimdall only runs a lightweight Node.js 22 Baileys socket and local SQL
 > [!WARNING]
 > **Avoid rotating VPN or residential/datacenter proxy IPs.** Frequently changing source IPs on a Linked Device session triggers WhatsApp security disconnects, forced re-pairing, or account bans. Use one stable IP (home ISP or a single static VPS IP).
 
-## 6. Backups & Troubleshooting
+## 7. Backups & Troubleshooting
 
 - **Back up safely:** Copy `data/auth/`, `data/heimdall.db`, `.env`, and `config/groups.json` to encrypted private storage. Never push backups to Git.
 - **Logged out (`DisconnectReason.loggedOut`):** Stop the process, remove `data/auth/`, start Heimdall again, and re-scan the QR code.
