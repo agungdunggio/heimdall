@@ -1,0 +1,60 @@
+import { index, integer, sqliteTable, text, uniqueIndex } from 'drizzle-orm/sqlite-core';
+
+export const groups = sqliteTable('groups', {
+  id: text('id').primaryKey(),
+  groupJid: text('group_jid').notNull().unique(),
+  displayName: text('display_name').notNull(),
+  enabled: integer('enabled', { mode: 'boolean' }).notNull().default(true),
+  dryRun: integer('dry_run', { mode: 'boolean' }).notNull().default(false),
+  paused: integer('paused', { mode: 'boolean' }).notNull().default(false),
+  createdAt: integer('created_at').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+});
+
+export const moderationEvents = sqliteTable(
+  'moderation_events',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    groupId: text('group_id')
+      .notNull()
+      .references(() => groups.id, { onDelete: 'cascade' }),
+    messageId: text('message_id').notNull(),
+    senderJid: text('sender_jid').notNull(),
+    ruleMatched: text('rule_matched').notNull(),
+    action: text('action').notNull(),
+    strikeApplied: integer('strike_applied', { mode: 'boolean' }).notNull().default(false),
+    payloadSummary: text('payload_summary').notNull(),
+    createdAt: integer('created_at').notNull(),
+  },
+  (table) => [
+    uniqueIndex('uq_moderation_events_group_msg').on(table.groupId, table.messageId),
+    index('idx_moderation_events_group_created').on(table.groupId, table.createdAt),
+  ]
+);
+
+export const memberStrikes = sqliteTable(
+  'member_strikes',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    groupId: text('group_id')
+      .notNull()
+      .references(() => groups.id, { onDelete: 'cascade' }),
+    senderJid: text('sender_jid').notNull(),
+    strikeCount: integer('strike_count').notNull().default(0),
+    lastRule: text('last_rule').notNull(),
+    lastMessageId: text('last_message_id').notNull(),
+    updatedAt: integer('updated_at').notNull(),
+  },
+  (table) => [uniqueIndex('uq_member_strikes_group_sender').on(table.groupId, table.senderJid)]
+);
+
+export const guardState = sqliteTable('guard_state', {
+  key: text('key').primaryKey(),
+  value: text('value').notNull(),
+  updatedAt: integer('updated_at').notNull(),
+});
+
+export type GroupRow = typeof groups.$inferSelect;
+export type ModerationEventRow = typeof moderationEvents.$inferSelect;
+export type MemberStrikeRow = typeof memberStrikes.$inferSelect;
+export type GuardStateRow = typeof guardState.$inferSelect;
