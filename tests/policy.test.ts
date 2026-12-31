@@ -301,4 +301,145 @@ describe('evaluatePolicy (I1-I4)', () => {
     });
     expect(second.action).toBe('rate_limited');
   });
+
+  it('audits unknown payloads with keys or wrapperChain in AUDIT_MODE and ignores text/protocol_revoke', () => {
+    const limiter = new SlidingWindowRateLimiter(5);
+    const unknownWithKeys: InspectedPayload = {
+      ...basePayload,
+      kind: 'unknown',
+      hasMedia: false,
+      topLevelKeys: ['conditionalRevealMessage'],
+      wrapperChain: [],
+    };
+    const unknownWithWrap: InspectedPayload = {
+      ...basePayload,
+      kind: 'unknown',
+      hasMedia: false,
+      topLevelKeys: [],
+      wrapperChain: ['spoilerMessage'],
+    };
+    const emptyUnknown: InspectedPayload = {
+      ...basePayload,
+      kind: 'unknown',
+      hasMedia: false,
+      topLevelKeys: [],
+      wrapperChain: [],
+    };
+
+    expect(
+      evaluatePolicy({
+        groupConfig,
+        groupPaused: false,
+        globalPaused: false,
+        globalAuditMode: true,
+        groupDryRun: false,
+        isBotRevoked: false,
+        senderJid: '6280000000055@s.whatsapp.net',
+        fromMe: false,
+        ownJids: new Set(),
+        payload: unknownWithKeys,
+        adminState: readyAdmins,
+        rateLimiter: limiter,
+      })
+    ).toEqual({ action: 'audit_only', reason: 'audit_mode_unknown' });
+
+    expect(
+      evaluatePolicy({
+        groupConfig,
+        groupPaused: false,
+        globalPaused: false,
+        globalAuditMode: true,
+        groupDryRun: false,
+        isBotRevoked: false,
+        senderJid: '6280000000055@s.whatsapp.net',
+        fromMe: false,
+        ownJids: new Set(),
+        payload: unknownWithWrap,
+        adminState: readyAdmins,
+        rateLimiter: limiter,
+      })
+    ).toEqual({ action: 'audit_only', reason: 'audit_mode_unknown' });
+
+    // Disabled when globalAuditMode is false or when no structural keys/wrappers exist.
+    expect(
+      evaluatePolicy({
+        groupConfig,
+        groupPaused: false,
+        globalPaused: false,
+        globalAuditMode: false,
+        groupDryRun: false,
+        isBotRevoked: false,
+        senderJid: '6280000000055@s.whatsapp.net',
+        fromMe: false,
+        ownJids: new Set(),
+        payload: unknownWithKeys,
+        adminState: readyAdmins,
+        rateLimiter: limiter,
+      }).action
+    ).toBe('ignore');
+
+    expect(
+      evaluatePolicy({
+        groupConfig,
+        groupPaused: false,
+        globalPaused: false,
+        globalAuditMode: true,
+        groupDryRun: false,
+        isBotRevoked: false,
+        senderJid: '6280000000055@s.whatsapp.net',
+        fromMe: false,
+        ownJids: new Set(),
+        payload: emptyUnknown,
+        adminState: readyAdmins,
+        rateLimiter: limiter,
+      }).action
+    ).toBe('ignore');
+
+    // Text and protocol_revoke remain ignored even in AUDIT_MODE.
+    expect(
+      evaluatePolicy({
+        groupConfig,
+        groupPaused: false,
+        globalPaused: false,
+        globalAuditMode: true,
+        groupDryRun: false,
+        isBotRevoked: false,
+        senderJid: '6280000000055@s.whatsapp.net',
+        fromMe: false,
+        ownJids: new Set(),
+        payload: basePayload,
+        adminState: readyAdmins,
+        rateLimiter: limiter,
+      }).action
+    ).toBe('ignore');
+
+    expect(
+      evaluatePolicy({
+        groupConfig,
+        groupPaused: false,
+        globalPaused: false,
+        globalAuditMode: true,
+        groupDryRun: false,
+        isBotRevoked: false,
+        senderJid: '6280000000055@s.whatsapp.net',
+        fromMe: false,
+        ownJids: new Set(),
+        payload: { ...basePayload, kind: 'protocol_revoke', isProtocolRevoke: true },
+        adminState: readyAdmins,
+        rateLimiter: limiter,
+      }).action
+    ).toBe('ignore');
+  });
+
+  it('matches audio_sticker rule for wrapped or hinted audio sticker payloads', () => {
+    const audioStickerPayload: InspectedPayload = {
+      ...basePayload,
+      kind: 'sticker',
+      hasMedia: true,
+      isSticker: true,
+      hasAudioStickerIndicator: true,
+      audioStickerReason: 'audio_sticker_wrapper',
+    };
+    expect(matchModerationRule(audioStickerPayload, groupConfig.rules)).toBe('audio_sticker');
+  });
 });

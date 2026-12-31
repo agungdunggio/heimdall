@@ -23,6 +23,10 @@ export const LOGGER_REDACT_PATHS = [
   '*.participant',
   'ownJids',
   '*.ownJids',
+  'myPN',
+  '*.myPN',
+  'myLID',
+  '*.myLID',
 ] as const;
 
 export function createLogger(

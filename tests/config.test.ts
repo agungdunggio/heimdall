@@ -125,5 +125,39 @@ describe('logger redaction (I6)', () => {
     expect(output).toContain('view_once');
     expect(LOGGER_REDACT_PATHS).toContain('senderJid');
     expect(LOGGER_REDACT_PATHS).toContain('participant');
+    expect(LOGGER_REDACT_PATHS).toContain('myPN');
+    expect(LOGGER_REDACT_PATHS).toContain('*.myPN');
+    expect(LOGGER_REDACT_PATHS).toContain('myLID');
+    expect(LOGGER_REDACT_PATHS).toContain('*.myLID');
+  });
+
+  it('redacts myPN and myLID at top-level and nested paths (I6)', () => {
+    const chunks: string[] = [];
+    const sink = new Writable({
+      write(chunk, _enc, cb) {
+        chunks.push(chunk.toString());
+        cb();
+      },
+    });
+
+    const logger = createLogger('info', false, sink);
+    logger.info(
+      {
+        myPN: '6280000000099@s.whatsapp.net',
+        myLID: '987654321@lid',
+        nested: {
+          myPN: '6280000000088@s.whatsapp.net',
+          myLID: '123456789@lid',
+        },
+      },
+      'baileys identity log'
+    );
+
+    const output = chunks.join('');
+    expect(output).not.toContain('6280000000099@s.whatsapp.net');
+    expect(output).not.toContain('987654321@lid');
+    expect(output).not.toContain('6280000000088@s.whatsapp.net');
+    expect(output).not.toContain('123456789@lid');
+    expect(output).toContain('[REDACTED]');
   });
 });

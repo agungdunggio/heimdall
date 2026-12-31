@@ -39,6 +39,13 @@ export const DEFAULT_DEDUP_CACHE_SIZE = 500;
 export const DEFAULT_GROUP_CACHE_SIZE = 100;
 export const DEFAULT_ADMIN_CACHE_TTL_MS = 5 * 60_000;
 
+/**
+ * Creates a Baileys child logger with Pino's level passed in the options argument (not as a log field).
+ */
+export function createBaileysLogger(logger: Logger): Logger {
+  return logger.child({ module: 'baileys' }, { level: 'warn' });
+}
+
 interface CachedAdminSnapshot {
   ownerJids: ReadonlySet<string>;
   adminJids: ReadonlySet<string>;
@@ -276,7 +283,7 @@ export class WhatsAppGroupAdapter implements GroupChannelAdapter {
     const sock = makeWASocket({
       version,
       auth: state,
-      logger: this.options.logger.child({ module: 'baileys', level: 'warn' }) as never,
+      logger: createBaileysLogger(this.options.logger) as never,
       markOnlineOnConnect: false,
       syncFullHistory: false,
     });
@@ -379,8 +386,8 @@ export class WhatsAppGroupAdapter implements GroupChannelAdapter {
   }
 
   /**
-   * Handles raw `CB:message` binary stanzas for Linked Device `<unavailable type="*view_once*"/>`
-   * notifications in whitelisted `@g.us` groups (I1, I4, I5).
+   * Handles raw `CB:message` binary stanzas for Linked Device `<unavailable>` notifications
+   * in whitelisted `@g.us` groups (I1, I4, I5, I6).
    */
   async handleRawMessageNode(node: BinaryNode): Promise<void> {
     if (!this.sock || !node?.attrs || node.attrs.offline) return;
@@ -396,8 +403,40 @@ export class WhatsAppGroupAdapter implements GroupChannelAdapter {
     }
 
     const unavailableNode = getBinaryNodeChild(node, 'unavailable');
-    const unavailableType = unavailableNode?.attrs?.type;
-    if (typeof unavailableType !== 'string' || !unavailableType.includes('view_once')) {
+    if (!unavailableNode) {
+      return;
+    }
+
+    const rawUnavailableType = unavailableNode.attrs?.type;
+    const unavailableType =
+      typeof rawUnavailableType === 'string'
+        ? rawUnavailableType.trim().toLowerCase().slice(0, 64)
+        : undefined;
+    const isViewOnceUnavailable = Boolean(unavailableType && unavailableType.includes('view_once'));
+    const isAudioStickerUnavailable = Boolean(
+      unavailableType && unavailableType.includes('audio_sticker')
+    );
+
+    if (!isViewOnceUnavailable && !isAudioStickerUnavailable) {
+      const rawMediaType = node.attrs.mediatype ?? unavailableNode.attrs?.mediatype;
+      const mediaType =
+        typeof rawMediaType === 'string' && rawMediaType.trim().length > 0
+          ? rawMediaType.trim().toLowerCase().slice(0, 64)
+          : undefined;
+      const childTags = Array.isArray(node.content)
+        ? node.content
+            .map((child) => child?.tag)
+            .filter((tag): tag is string => typeof tag === 'string' && tag.length > 0)
+            .slice(0, 16)
+        : [];
+      this.options.logger.info(
+        {
+          unavailableType: unavailableType || 'unknown',
+          ...(mediaType ? { mediaType } : {}),
+          childTags,
+        },
+        'Observed unsupported unavailable stanza in whitelisted group'
+      );
       return;
     }
 
@@ -410,15 +449,24 @@ export class WhatsAppGroupAdapter implements GroupChannelAdapter {
       this.sock.user?.id ?? this.sock.authState?.creds?.me?.id ?? '',
       this.sock.user?.lid ?? this.sock.authState?.creds?.me?.lid ?? ''
     );
-    (fullMessage.key as { isViewOnce?: boolean }).isViewOnce = true;
 
-    const viewOnceHint = parseViewOnceMediaHint(
-      node.attrs.mediatype ?? unavailableNode?.attrs?.mediatype
-    );
-    await this.handleUpsertMessage(fullMessage, viewOnceHint);
+    if (isViewOnceUnavailable) {
+      (fullMessage.key as { isViewOnce?: boolean }).isViewOnce = true;
+      const viewOnceHint = parseViewOnceMediaHint(
+        node.attrs.mediatype ?? unavailableNode.attrs?.mediatype
+      );
+      await this.handleUpsertMessage(fullMessage, viewOnceHint);
+      return;
+    }
+
+    await this.handleUpsertMessage(fullMessage, undefined, true);
   }
 
-  async handleUpsertMessage(msg: WAMessage, viewOnceHint?: ViewOnceMediaKind): Promise<void> {
+  async handleUpsertMessage(
+    msg: WAMessage,
+    viewOnceHint?: ViewOnceMediaKind,
+    audioStickerHint?: boolean
+  ): Promise<void> {
     if (!this.sock) return;
 
     const rawRemoteJid = msg.key?.remoteJid;
@@ -476,7 +524,7 @@ export class WhatsAppGroupAdapter implements GroupChannelAdapter {
     }
     this.handledMessageIds.add(dedupKey);
 
-    const payload = inspectWhatsAppMessage(msg, viewOnceHint);
+    const payload = inspectWhatsAppMessage(msg, viewOnceHint, audioStickerHint);
     if (payload.isProtocolRevoke) {
       return;
     }
