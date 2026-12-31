@@ -141,6 +141,22 @@ export class WhatsAppGroupAdapter implements GroupChannelAdapter {
     this.groupAdminCache.delete(stripDeviceSuffix(groupJid));
   }
 
+  handleConnectionOpen(user?: { id?: string; lid?: string }): void {
+    this.reconnectAttempts = 0;
+    this.invalidateGroupAdminCache();
+    this.ownJids = new Set<string>();
+    if (user?.id) {
+      this.ownJids.add(stripDeviceSuffix(user.id));
+    }
+    if (user?.lid) {
+      this.ownJids.add(stripDeviceSuffix(user.lid));
+    }
+    this.options.logger.info(
+      { whitelistedGroups: this.whitelistedGroupJidSet.size, ownJids: [...this.ownJids] },
+      'WhatsApp connected; Heimdall group guard active.'
+    );
+  }
+
   async getGroupAdmins(groupJid: string, now = Date.now()): Promise<GroupAdminSnapshot> {
     const cleanGroupJid = stripDeviceSuffix(groupJid);
     if (!isGroupJid(cleanGroupJid) || !this.whitelistedGroupJidSet.has(cleanGroupJid)) {
@@ -303,18 +319,7 @@ export class WhatsAppGroupAdapter implements GroupChannelAdapter {
       }
 
       if (connection === 'open') {
-        this.reconnectAttempts = 0;
-        this.ownJids = new Set<string>();
-        if (sock.user?.id) {
-          this.ownJids.add(stripDeviceSuffix(sock.user.id));
-        }
-        if (sock.user?.lid) {
-          this.ownJids.add(stripDeviceSuffix(sock.user.lid));
-        }
-        this.options.logger.info(
-          { whitelistedGroups: this.whitelistedGroupJidSet.size, ownJids: [...this.ownJids] },
-          'WhatsApp connected; Heimdall group guard active.'
-        );
+        this.handleConnectionOpen(sock.user);
       }
 
       if (connection === 'close') {

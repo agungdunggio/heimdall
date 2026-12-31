@@ -1,3 +1,4 @@
+import { Writable } from 'node:stream';
 import pino from 'pino';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type {
@@ -198,5 +199,157 @@ describe('GuardOrchestrator', () => {
     await orchestrator.handleGroupMessage(makeIncoming({ messageId: 'msg-audit' }));
     expect(channel.deleteMessage).not.toHaveBeenCalled();
     expect(notify).toHaveBeenCalledWith(expect.stringContaining('[Heimdall DRY-RUN]'));
+  });
+
+  it('suppresses duplicate rate_limited alerts during cooldown and reports suppressed count after expiry', async () => {
+    handle = await createDatabase(':memory:');
+    const repo = new GuardRepository(handle.db);
+    await repo.upsertGroup(groupConfig);
+    const control = new ControlService(repo, false, [groupConfig]);
+    const { channel } = makeMockChannel(readyAdmins);
+    const notify = vi.fn().mockResolvedValue(undefined);
+    const rateLimiter = new SlidingWindowRateLimiter(1, 120_000);
+
+    const orchestrator = new GuardOrchestrator({
+      logger: pino({ level: 'silent' }),
+      repo,
+      channel,
+      control,
+      rateLimiter,
+      groupConfigs: [groupConfig],
+      alertNotifier: { notify },
+      alertCooldownMs: 15_000,
+      rateLimitAlertCooldownMs: 60_000,
+    });
+
+    const t0 = 1_000_000;
+    // Consume the single allowed revoke slot.
+    await orchestrator.handleGroupMessage(makeIncoming({ messageId: 'msg-rl-0' }), t0);
+    // First rate-limited message sends alert.
+    await orchestrator.handleGroupMessage(makeIncoming({ messageId: 'msg-rl-1' }), t0 + 1_000);
+    // Two duplicates within 60s cooldown are suppressed.
+    await orchestrator.handleGroupMessage(makeIncoming({ messageId: 'msg-rl-2' }), t0 + 20_000);
+    await orchestrator.handleGroupMessage(makeIncoming({ messageId: 'msg-rl-3' }), t0 + 59_000);
+
+    expect(notify).toHaveBeenCalledTimes(2);
+    expect(notify.mock.calls[1]?.[0]).toContain('[Heimdall RATE-LIMIT]');
+    expect(notify.mock.calls[1]?.[0]).not.toContain('suppressed');
+
+    // After 60s cooldown expires, alert is emitted with (+2 suppressed).
+    await orchestrator.handleGroupMessage(makeIncoming({ messageId: 'msg-rl-4' }), t0 + 61_000);
+    expect(notify).toHaveBeenCalledTimes(3);
+    expect(notify.mock.calls[2]?.[0]).toContain('[Heimdall RATE-LIMIT]');
+    expect(notify.mock.calls[2]?.[0]).toContain('(+2 suppressed)');
+  });
+
+  it('suppresses burst deleted alerts per rule while still deleting and incrementing every strike', async () => {
+    handle = await createDatabase(':memory:');
+    const repo = new GuardRepository(handle.db);
+    await repo.upsertGroup(groupConfig);
+    const control = new ControlService(repo, false, [groupConfig]);
+    const { channel } = makeMockChannel(readyAdmins);
+    const notify = vi.fn().mockResolvedValue(undefined);
+
+    const orchestrator = new GuardOrchestrator({
+      logger: pino({ level: 'silent' }),
+      repo,
+      channel,
+      control,
+      rateLimiter: new SlidingWindowRateLimiter(10),
+      groupConfigs: [groupConfig],
+      alertNotifier: { notify },
+      alertCooldownMs: 15_000,
+      rateLimitAlertCooldownMs: 60_000,
+    });
+
+    const t0 = 2_000_000;
+    await orchestrator.handleGroupMessage(makeIncoming({ messageId: 'msg-vo-a' }), t0);
+    await orchestrator.handleGroupMessage(makeIncoming({ messageId: 'msg-vo-b' }), t0 + 2_000);
+    await orchestrator.handleGroupMessage(makeIncoming({ messageId: 'msg-vo-c' }), t0 + 5_000);
+
+    // Different rule alerts independently inside the same cooldown window.
+    await orchestrator.handleGroupMessage(
+      makeIncoming({
+        messageId: 'msg-ptv-1',
+        payload: {
+          ...makeIncoming().payload,
+          kind: 'ptv_video_note',
+          isViewOnce: false,
+          viewOnceMedia: undefined,
+          isPtvVideoNote: true,
+          topLevelKeys: ['ptvMessage'],
+          wrapperChain: [],
+        },
+      }),
+      t0 + 6_000
+    );
+
+    // Every offending message is still deleted and struck.
+    expect(channel.deleteMessage).toHaveBeenCalledTimes(4);
+    expect(
+      (await repo.getMemberStrike('group-1', '6280000000055@s.whatsapp.net'))?.strikeCount
+    ).toBe(4);
+    // Only 1 view_once alert + 1 ptv_video_note alert emitted so far.
+    expect(notify).toHaveBeenCalledTimes(2);
+    expect(notify.mock.calls[0]?.[0]).toContain('Rule: view_once');
+    expect(notify.mock.calls[1]?.[0]).toContain('Rule: ptv_video_note');
+
+    // After 15s cooldown expires for view_once, emit alert with (+2 suppressed).
+    await orchestrator.handleGroupMessage(makeIncoming({ messageId: 'msg-vo-d' }), t0 + 15_000);
+    expect(channel.deleteMessage).toHaveBeenCalledTimes(5);
+    expect(
+      (await repo.getMemberStrike('group-1', '6280000000055@s.whatsapp.net'))?.strikeCount
+    ).toBe(5);
+    expect(notify).toHaveBeenCalledTimes(3);
+    expect(notify.mock.calls[2]?.[0]).toContain('Rule: view_once');
+    expect(notify.mock.calls[2]?.[0]).toContain('(+2 suppressed)');
+  });
+
+  it('logs only errName and sends generic error alert when handleSelfCommand throws', async () => {
+    handle = await createDatabase(':memory:');
+    const repo = new GuardRepository(handle.db);
+    await repo.upsertGroup(groupConfig);
+    const control = new ControlService(repo, false, [groupConfig]);
+    const secretMessage = 'super-secret-token-value-12345';
+    vi.spyOn(control, 'handleCommand').mockRejectedValueOnce(new TypeError(secretMessage));
+
+    const chunks: string[] = [];
+    const sink = new Writable({
+      write(chunk, _enc, cb) {
+        chunks.push(chunk.toString());
+        cb();
+      },
+    });
+    const logger = pino({ level: 'error' }, sink);
+    const { channel, sendOwnerAlert } = makeMockChannel(readyAdmins);
+
+    const orchestrator = new GuardOrchestrator({
+      logger,
+      repo,
+      channel,
+      control,
+      rateLimiter: new SlidingWindowRateLimiter(5),
+      groupConfigs: [groupConfig],
+      alertNotifier: { notify: vi.fn().mockResolvedValue(undefined) },
+    });
+
+    await orchestrator.handleSelfCommand({
+      channel: 'whatsapp',
+      chatId: '6280000000000@s.whatsapp.net',
+      messageId: 'self-cmd-1',
+      text: '!guard status',
+      isNoteToSelf: true,
+    });
+
+    expect(sendOwnerAlert).toHaveBeenCalledWith(
+      'Heimdall encountered an internal error while processing that command.'
+    );
+    const rawLog = chunks.join('');
+    expect(rawLog).toContain('TypeError');
+    expect(rawLog).not.toContain(secretMessage);
+    expect(rawLog).not.toContain('stack');
+    const parsed = JSON.parse(rawLog.trim()) as Record<string, unknown>;
+    expect(parsed.errName).toBe('TypeError');
+    expect(parsed.err).toBeUndefined();
   });
 });
