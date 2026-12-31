@@ -43,11 +43,11 @@ Every change to message routing, group whitelisting, admin immunity, revoke rate
 
 > **Note:** This specification plus Vitest tests (including any property-based tests) are **not** formal proof. Never claim "formally verified" from tests alone.
 
-| Invariant | Planned Modules | Tests | Formal Check |
+| Invariant | Modules | Tests | Formal Check |
 | --- | --- | --- | --- |
-| I1 (Group Whitelist & Drop DMs) | `src/channels/whatsapp/client.ts`, `src/config/groups.ts` | Unit/regression tests | Tests only |
-| I2 (Admin/Owner Immunity) | `src/core/admin-guard.ts`, `src/core/moderator.ts`, `src/channels/whatsapp/client.ts` | Unit/regression tests | Required on changes via `.agents/skills/verify-formal-<property>/` *(not yet created)* |
-| I3 (Rate-Limit, Non-Recursion & Strikes) | `src/core/rate-limiter.ts`, `src/core/moderator.ts`, `src/db/repository.ts` | Unit/regression tests | Required on changes via `.agents/skills/verify-formal-<property>/` *(not yet created)* |
-| I4 (View Once/Sound Fail-Safe & Audit Mode) | `src/detectors/`, `src/core/moderator.ts` | Unit/regression tests | Tests only |
-| I5 (Bounded Caches & Streaming Limits) | `src/channels/whatsapp/`, `src/core/` | Unit/regression tests | Tests only |
-| I6 (Privacy & Secret Redaction) | `src/config/logger.ts`, `src/notifications/telegram.ts` | Unit/regression tests | Tests only |
+| I1 (Group Whitelist & Drop DMs) | `src/channels/whatsapp/client.ts`, `src/config/groups.ts`, `src/core/policy.ts` | Unit/regression tests | Tests only |
+| I2 (Admin/Owner Immunity) | `src/core/policy.ts`, `src/core/orchestrator.ts`, `src/channels/whatsapp/client.ts` | Unit/regression tests | Required on changes via [.agents/skills/verify-formal-admin-immunity/SKILL.md](../.agents/skills/verify-formal-admin-immunity/SKILL.md) |
+| I3 (Rate-Limit, Non-Recursion & Strikes) | `src/core/policy.ts`, `src/core/orchestrator.ts`, `src/channels/whatsapp/client.ts`, `src/db/repository.ts` | Unit/regression tests | Required on changes via [.agents/skills/verify-formal-revoke-safety/SKILL.md](../.agents/skills/verify-formal-revoke-safety/SKILL.md) |
+| I4 (View Once/Sound Fail-Safe & Audit Mode) | `src/channels/whatsapp/inspect.ts`, `src/core/policy.ts`, `src/core/orchestrator.ts` | Unit/regression tests | Tests only |
+| I5 (Bounded Caches & Streaming Limits) | `src/channels/whatsapp/jid.ts`, `src/channels/whatsapp/client.ts`, `src/core/policy.ts` | Unit/regression tests | Tests only |
+| I6 (Privacy & Secret Redaction) | `src/config/logger.ts`, `src/channels/whatsapp/inspect.ts`, `src/notifications/telegram.ts` | Unit/regression tests | Tests only |

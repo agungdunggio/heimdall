@@ -4,29 +4,37 @@
     "groupJid": "120363000000000001@g.us",
     "displayName": "Example Group One",
     "enabled": true,
-    "auditMode": true,
+    "dryRun": true,
     "rules": {
-      "viewOnce": true,
-      "prankAudio": true,
-      "prankSticker": true
+      "blockViewOnce": true,
+      "blockPtvVideoNote": true,
+      "blockAudioMessages": false,
+      "blockShortVideoWithAudioSec": 0,
+      "blockAudioStickers": true,
+      "auditUnknownStickers": true
     },
-    "strikeThreshold": 3,
-    "immuneJids": []
+    "exemptAdmins": true,
+    "exemptSenders": [],
+    "strikeThreshold": 3
   },
   {
     "id": "group-2",
     "groupJid": "120363000000000002@g.us",
     "displayName": "Example Group Two",
     "enabled": false,
-    "auditMode": true,
+    "dryRun": true,
     "rules": {
-      "viewOnce": true,
-      "prankAudio": false,
-      "prankSticker": false
+      "blockViewOnce": true,
+      "blockPtvVideoNote": true,
+      "blockAudioMessages": false,
+      "blockShortVideoWithAudioSec": 5,
+      "blockAudioStickers": true,
+      "auditUnknownStickers": false
     },
-    "strikeThreshold": 5,
-    "immuneJids": [
+    "exemptAdmins": true,
+    "exemptSenders": [
       "6280000000000@s.whatsapp.net"
-    ]
+    ],
+    "strikeThreshold": 5
   }
 ]
