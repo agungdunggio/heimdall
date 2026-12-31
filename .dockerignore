@@ -1,0 +1,10 @@
+node_modules
+dist
+.pnpm-store
+data
+docs-dev
+config/groups.json
+.env
+.env.*
+.git
+*.log

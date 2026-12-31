@@ -1,0 +1,32 @@
+[
+  {
+    "id": "group-1",
+    "groupJid": "120363000000000001@g.us",
+    "displayName": "Example Group One",
+    "enabled": true,
+    "auditMode": true,
+    "rules": {
+      "viewOnce": true,
+      "prankAudio": true,
+      "prankSticker": true
+    },
+    "strikeThreshold": 3,
+    "immuneJids": []
+  },
+  {
+    "id": "group-2",
+    "groupJid": "120363000000000002@g.us",
+    "displayName": "Example Group Two",
+    "enabled": false,
+    "auditMode": true,
+    "rules": {
+      "viewOnce": true,
+      "prankAudio": false,
+      "prankSticker": false
+    },
+    "strikeThreshold": 5,
+    "immuneJids": [
+      "6280000000000@s.whatsapp.net"
+    ]
+  }
+]

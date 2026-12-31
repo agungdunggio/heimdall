@@ -1,0 +1,14 @@
+services:
+  heimdall:
+    build: .
+    container_name: heimdall
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+      - ./config:/app/config:ro
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
