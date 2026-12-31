@@ -13,6 +13,17 @@
       "blockAudioStickers": true,
       "auditUnknownStickers": true
     },
+    "kickPoll": {
+      "enabled": true,
+      "minReporters": 2,
+      "adminSingleTrigger": true,
+      "durationSeconds": 180,
+      "minTotalVotes": 5,
+      "maxMessageAgeSeconds": 900,
+      "maxKicksPerHour": 3,
+      "reporterCooldownSeconds": 900,
+      "deleteVideoOnKick": true
+    },
     "exemptAdmins": true,
     "exemptSenders": [],
     "strikeThreshold": 3
@@ -30,6 +41,17 @@
       "blockShortVideoWithAudioSec": 5,
       "blockAudioStickers": true,
       "auditUnknownStickers": false
+    },
+    "kickPoll": {
+      "enabled": false,
+      "minReporters": 2,
+      "adminSingleTrigger": true,
+      "durationSeconds": 180,
+      "minTotalVotes": 5,
+      "maxMessageAgeSeconds": 900,
+      "maxKicksPerHour": 3,
+      "reporterCooldownSeconds": 900,
+      "deleteVideoOnKick": true
     },
     "exemptAdmins": true,
     "exemptSenders": [

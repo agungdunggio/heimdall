@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { GroupAdminSnapshot, InspectedPayload } from '../src/channels/types.js';
-import type { GroupConfig } from '../src/config/groups.js';
+import { DEFAULT_KICK_POLL_CONFIG, type GroupConfig } from '../src/config/groups.js';
 import {
   evaluatePolicy,
   evaluateSenderImmunity,
@@ -22,6 +22,7 @@ const groupConfig: GroupConfig = {
     blockAudioStickers: true,
     auditUnknownStickers: true,
   },
+  kickPoll: DEFAULT_KICK_POLL_CONFIG,
   exemptAdmins: true,
   exemptSenders: ['6280000000009@s.whatsapp.net'],
   strikeThreshold: 3,

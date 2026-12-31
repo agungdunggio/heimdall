@@ -83,23 +83,39 @@ export class SlidingWindowRateLimiter {
     return active;
   }
 
+  private resolveLimit(limitOverride?: number): number {
+    if (limitOverride === undefined) {
+      return this.limitPerWindow;
+    }
+    if (!Number.isInteger(limitOverride) || limitOverride < 1) {
+      throw new RangeError('SlidingWindowRateLimiter limitOverride must be >= 1');
+    }
+    return limitOverride;
+  }
+
   getCount(groupJid: string, now = Date.now()): number {
     return this.prune(groupJid, now).length;
   }
 
-  canConsume(groupJid: string, now = Date.now()): boolean {
-    return this.prune(groupJid, now).length < this.limitPerWindow;
+  canConsume(groupJid: string, now = Date.now(), limitOverride?: number): boolean {
+    const limit = this.resolveLimit(limitOverride);
+    return this.prune(groupJid, now).length < limit;
   }
 
-  consume(groupJid: string, now = Date.now()): { allowed: boolean; count: number; limit: number } {
+  consume(
+    groupJid: string,
+    now = Date.now(),
+    limitOverride?: number
+  ): { allowed: boolean; count: number; limit: number } {
+    const limit = this.resolveLimit(limitOverride);
     const clean = stripDeviceSuffix(groupJid);
     const active = this.prune(clean, now);
-    if (active.length >= this.limitPerWindow) {
-      return { allowed: false, count: active.length, limit: this.limitPerWindow };
+    if (active.length >= limit) {
+      return { allowed: false, count: active.length, limit };
     }
     active.push(now);
     this.buckets.set(clean, active);
-    return { allowed: true, count: active.length, limit: this.limitPerWindow };
+    return { allowed: true, count: active.length, limit };
   }
 
   reset(groupJid?: string): void {

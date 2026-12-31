@@ -24,6 +24,32 @@ export const DEFAULT_GROUP_RULES: GroupRulesConfig = {
   auditUnknownStickers: false,
 };
 
+export const kickPollConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  minReporters: z.number().int().min(1).max(10).default(2),
+  adminSingleTrigger: z.boolean().default(true),
+  durationSeconds: z.number().int().min(30).max(1800).default(180),
+  minTotalVotes: z.number().int().min(1).max(100).default(5),
+  maxMessageAgeSeconds: z.number().int().min(60).max(86400).default(900),
+  maxKicksPerHour: z.number().int().min(1).max(20).default(3),
+  reporterCooldownSeconds: z.number().int().min(0).max(86400).default(900),
+  deleteVideoOnKick: z.boolean().default(true),
+});
+
+export type KickPollConfig = z.infer<typeof kickPollConfigSchema>;
+
+export const DEFAULT_KICK_POLL_CONFIG: KickPollConfig = {
+  enabled: true,
+  minReporters: 2,
+  adminSingleTrigger: true,
+  durationSeconds: 180,
+  minTotalVotes: 5,
+  maxMessageAgeSeconds: 900,
+  maxKicksPerHour: 3,
+  reporterCooldownSeconds: 900,
+  deleteVideoOnKick: true,
+};
+
 export const groupConfigSchema = z.object({
   id: z.string().trim().min(1),
   groupJid: z
@@ -34,6 +60,7 @@ export const groupConfigSchema = z.object({
   enabled: z.boolean().default(true),
   dryRun: z.boolean().default(false),
   rules: groupRulesSchema.default(DEFAULT_GROUP_RULES),
+  kickPoll: kickPollConfigSchema.default(DEFAULT_KICK_POLL_CONFIG),
   exemptAdmins: z
     .boolean()
     .default(true)
