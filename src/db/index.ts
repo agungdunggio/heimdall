@@ -70,7 +70,7 @@ const INIT_STATEMENTS = [
     resolved_at INTEGER
   )`,
   `CREATE INDEX IF NOT EXISTS idx_kick_polls_status_expires ON kick_polls (status, expires_at)`,
-  `CREATE INDEX IF NOT EXISTS idx_kick_polls_group_target_msg ON kick_polls (group_id, target_message_id)`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_kick_polls_group_target_msg ON kick_polls (group_id, target_message_id)`,
   `CREATE INDEX IF NOT EXISTS idx_kick_polls_group_target_status ON kick_polls (group_id, target_jid, status)`,
   `CREATE TABLE IF NOT EXISTS kick_poll_votes (
     poll_id TEXT NOT NULL REFERENCES kick_polls(id) ON DELETE CASCADE,

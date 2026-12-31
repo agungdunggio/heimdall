@@ -602,10 +602,17 @@ describe('evaluateKickPollOutcome (I2, quorum, dry-run, rate-limit)', () => {
     expect(limiter.getCount(baseGroup.groupJid, NOW)).toBe(0);
   });
 
-  it('enforces per-group hourly kick rate limit and recovers after window expires', () => {
-    const limiter = new SlidingWindowRateLimiter(2, KICK_RATE_LIMIT_WINDOW_MS);
+  it('enforces per-group maxKicksPerHour override on a shared rate limiter and recovers after window (M2)', () => {
+    // Shared limiter has default limit 10, while group config sets maxKicksPerHour = 2.
+    const sharedLimiter = new SlidingWindowRateLimiter(10, KICK_RATE_LIMIT_WINDOW_MS);
+    const otherGroup: GroupConfig = {
+      ...baseGroup,
+      id: 'group-2',
+      groupJid: '120363000000000002@g.us',
+      kickPoll: { ...baseGroup.kickPoll, maxKicksPerHour: 1 },
+    };
     const common = {
-      groupConfig: baseGroup,
+      groupConfig: { ...baseGroup, kickPoll: { ...baseGroup.kickPoll, maxKicksPerHour: 2 } },
       globalAuditMode: false,
       groupDryRun: false,
       targetJid: TARGET_PN,
@@ -613,7 +620,7 @@ describe('evaluateKickPollOutcome (I2, quorum, dry-run, rate-limit)', () => {
       adminState: readyAdmins,
       kickVotes: 5,
       keepVotes: 0,
-      kickRateLimiter: limiter,
+      kickRateLimiter: sharedLimiter,
     };
 
     expect(evaluateKickPollOutcome({ ...common, now: NOW }).action).toBe('kick');
@@ -627,9 +634,79 @@ describe('evaluateKickPollOutcome (I2, quorum, dry-run, rate-limit)', () => {
       totalVotes: 5,
     });
 
+    // Separate group enforces its own limitOverride = 1 independently.
+    expect(
+      evaluateKickPollOutcome({ ...common, groupConfig: otherGroup, now: NOW + 2_000 }).action
+    ).toBe('kick');
+    expect(
+      evaluateKickPollOutcome({ ...common, groupConfig: otherGroup, now: NOW + 2_500 })
+    ).toEqual({
+      action: 'rate_limited',
+      currentCount: 1,
+      limitPerHour: 1,
+      kickVotes: 5,
+      keepVotes: 0,
+      totalVotes: 5,
+    });
+
+    // Invalid limitOverride fails fast.
+    expect(() => sharedLimiter.canConsume(baseGroup.groupJid, NOW, 0)).toThrow(RangeError);
+    expect(() => sharedLimiter.consume(baseGroup.groupJid, NOW, 1.5)).toThrow(RangeError);
+
     // After 1 hour window passes, kicks are allowed again.
     expect(
       evaluateKickPollOutcome({ ...common, now: NOW + KICK_RATE_LIMIT_WINDOW_MS + 1 }).action
     ).toBe('kick');
+  });
+
+  it('fails closed (returns keep) when group or kickPoll is disabled mid-poll (L2)', () => {
+    const limiter = new SlidingWindowRateLimiter(3, KICK_RATE_LIMIT_WINDOW_MS);
+
+    expect(
+      evaluateKickPollOutcome({
+        groupConfig: { ...baseGroup, enabled: false },
+        globalAuditMode: false,
+        groupDryRun: false,
+        targetJid: TARGET_PN,
+        ownJids,
+        adminState: readyAdmins,
+        kickVotes: 5,
+        keepVotes: 0,
+        kickRateLimiter: limiter,
+        now: NOW,
+      })
+    ).toEqual({
+      action: 'keep',
+      reason: 'group_disabled',
+      kickVotes: 5,
+      keepVotes: 0,
+      totalVotes: 5,
+    });
+
+    expect(
+      evaluateKickPollOutcome({
+        groupConfig: {
+          ...baseGroup,
+          kickPoll: { ...baseGroup.kickPoll, enabled: false },
+        },
+        globalAuditMode: false,
+        groupDryRun: false,
+        targetJid: TARGET_PN,
+        ownJids,
+        adminState: readyAdmins,
+        kickVotes: 5,
+        keepVotes: 0,
+        kickRateLimiter: limiter,
+        now: NOW,
+      })
+    ).toEqual({
+      action: 'keep',
+      reason: 'kick_poll_disabled',
+      kickVotes: 5,
+      keepVotes: 0,
+      totalVotes: 5,
+    });
+
+    expect(limiter.getCount(baseGroup.groupJid, NOW)).toBe(0);
   });
 });

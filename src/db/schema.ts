@@ -78,7 +78,7 @@ export const kickPolls = sqliteTable(
   },
   (table) => [
     index('idx_kick_polls_status_expires').on(table.status, table.expiresAt),
-    index('idx_kick_polls_group_target_msg').on(table.groupId, table.targetMessageId),
+    uniqueIndex('uq_kick_polls_group_target_msg').on(table.groupId, table.targetMessageId),
     index('idx_kick_polls_group_target_status').on(
       table.groupId,
       table.targetJid,

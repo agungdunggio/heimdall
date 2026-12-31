@@ -1,4 +1,5 @@
 import { and, asc, count, desc, eq, sql } from 'drizzle-orm';
+import { normalizeJidList, stripDeviceSuffix } from '../channels/whatsapp/jid.js';
 import type { GroupConfig } from '../config/groups.js';
 import type { GuardDatabase } from './index.js';
 import {
@@ -279,8 +280,8 @@ export class GuardRepository {
       id: input.id,
       groupId: input.groupId,
       groupJid: input.groupJid,
-      targetJid: input.targetJid,
-      targetAliasesJson: JSON.stringify(input.targetAliases),
+      targetJid: stripDeviceSuffix(input.targetJid),
+      targetAliasesJson: JSON.stringify(normalizeJidList(input.targetAliases)),
       targetMessageId: input.targetMessageId,
       targetMessageParticipant: input.targetMessageParticipant ?? null,
       pollMessageSecretB64: Buffer.from(input.pollMessageSecret).toString('base64'),
@@ -306,13 +307,16 @@ export class GuardRepository {
 
   async getKickPollSecret(pollId: string): Promise<Uint8Array | undefined> {
     const rows = await this.db
-      .select({ secretB64: kickPolls.pollMessageSecretB64 })
+      .select({
+        status: kickPolls.status,
+        secretB64: kickPolls.pollMessageSecretB64,
+      })
       .from(kickPolls)
       .where(eq(kickPolls.id, pollId))
       .limit(1);
-    const secretB64 = rows[0]?.secretB64;
-    if (!secretB64) return undefined;
-    return new Uint8Array(Buffer.from(secretB64, 'base64'));
+    const row = rows[0];
+    if (!row || row.status !== 'active' || row.secretB64.length === 0) return undefined;
+    return new Uint8Array(Buffer.from(row.secretB64, 'base64'));
   }
 
   async listActiveKickPolls(): Promise<KickPollRow[]> {
@@ -334,45 +338,68 @@ export class GuardRepository {
     return rows.length > 0;
   }
 
-  async hasActivePollForTarget(groupId: string, targetJid: string): Promise<boolean> {
+  async hasActivePollForTarget(
+    groupId: string,
+    targetJid: string,
+    targetAliases?: readonly string[]
+  ): Promise<boolean> {
+    const candidates = new Set<string>();
+    const cleanPrimary = stripDeviceSuffix(targetJid);
+    if (cleanPrimary) candidates.add(cleanPrimary);
+    for (const alias of targetAliases ?? []) {
+      const clean = stripDeviceSuffix(alias);
+      if (clean) candidates.add(clean);
+    }
+    if (candidates.size === 0) return false;
+
     const rows = await this.db
-      .select({ id: kickPolls.id })
+      .select({
+        targetJid: kickPolls.targetJid,
+        targetAliasesJson: kickPolls.targetAliasesJson,
+      })
       .from(kickPolls)
-      .where(
-        and(
-          eq(kickPolls.groupId, groupId),
-          eq(kickPolls.targetJid, targetJid),
-          eq(kickPolls.status, 'active')
-        )
-      )
-      .limit(1);
-    return rows.length > 0;
+      .where(and(eq(kickPolls.groupId, groupId), eq(kickPolls.status, 'active')));
+
+    for (const row of rows) {
+      if (candidates.has(stripDeviceSuffix(row.targetJid))) {
+        return true;
+      }
+      try {
+        const parsed: unknown = JSON.parse(row.targetAliasesJson);
+        if (Array.isArray(parsed)) {
+          for (const entry of parsed) {
+            if (typeof entry === 'string' && candidates.has(stripDeviceSuffix(entry))) {
+              return true;
+            }
+          }
+        }
+      } catch {
+        // Ignore malformed alias JSON and continue checking other rows.
+      }
+    }
+    return false;
   }
 
   async upsertKickPollVote(input: UpsertKickPollVoteInput): Promise<{ updated: boolean }> {
     const updatedAt = input.updatedAt ?? Date.now();
+    const voterJid = stripDeviceSuffix(input.voterJid);
+
     return this.db.transaction(async (tx) => {
-      const existingRows = await tx
-        .select({ senderTimestampMs: kickPollVotes.senderTimestampMs })
-        .from(kickPollVotes)
-        .where(
-          and(
-            eq(kickPollVotes.pollId, input.pollId),
-            eq(kickPollVotes.voterJid, input.voterJid)
-          )
-        )
+      const pollRows = await tx
+        .select({ status: kickPolls.status })
+        .from(kickPolls)
+        .where(eq(kickPolls.id, input.pollId))
         .limit(1);
 
-      const existing = existingRows[0];
-      if (existing && input.senderTimestampMs < existing.senderTimestampMs) {
+      if (pollRows[0]?.status !== 'active') {
         return { updated: false };
       }
 
-      await tx
+      const updatedRows = await tx
         .insert(kickPollVotes)
         .values({
           pollId: input.pollId,
-          voterJid: input.voterJid,
+          voterJid,
           choice: input.choice,
           senderTimestampMs: input.senderTimestampMs,
           updatedAt,
@@ -384,9 +411,11 @@ export class GuardRepository {
             senderTimestampMs: input.senderTimestampMs,
             updatedAt,
           },
-        });
+          setWhere: sql`excluded.sender_timestamp_ms >= ${kickPollVotes.senderTimestampMs}`,
+        })
+        .returning({ voterJid: kickPollVotes.voterJid });
 
-      return { updated: true };
+      return { updated: updatedRows.length > 0 };
     });
   }
 
@@ -416,6 +445,7 @@ export class GuardRepository {
         status: input.status,
         kickVotes: input.kickVotes,
         keepVotes: input.keepVotes,
+        pollMessageSecretB64: '',
         resolvedAt: input.resolvedAt ?? Date.now(),
       })
       .where(and(eq(kickPolls.id, input.pollId), eq(kickPolls.status, 'active')))

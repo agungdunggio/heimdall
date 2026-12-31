@@ -148,10 +148,53 @@ describe('GuardRepository (I3)', () => {
     expect(await repo.hasPollForTargetMessage('group-1', 'vid-msg-1')).toBe(true);
     expect(await repo.hasPollForTargetMessage('group-1', 'vid-msg-2')).toBe(false);
     expect(await repo.hasActivePollForTarget('group-1', '6280000000077@s.whatsapp.net')).toBe(true);
+    // Matches LID <-> PN aliases and device suffixes (M3).
+    expect(await repo.hasActivePollForTarget('group-1', '777777:2@lid')).toBe(true);
+    expect(
+      await repo.hasActivePollForTarget('group-1', '999999@lid', ['6280000000077:5@s.whatsapp.net'])
+    ).toBe(true);
     expect(await repo.hasActivePollForTarget('group-1', '6280000000088@s.whatsapp.net')).toBe(false);
+
+    // Normalizes targetJid and targetAliases device suffixes on insert (M3).
+    await repo.createKickPoll({
+      id: 'poll-norm',
+      groupId: 'group-1',
+      groupJid: sampleGroup.groupJid,
+      targetJid: '6280000000099:4@s.whatsapp.net',
+      targetAliases: ['6280000000099:4@s.whatsapp.net', '999999:1@lid', '999999:2@lid'],
+      targetMessageId: 'vid-msg-norm',
+      pollMessageSecret: secret,
+      kickOptionHash: 'hash-kick',
+      keepOptionHash: 'hash-keep',
+      expiresAt: 181_000,
+      createdAt: 1_000,
+    });
+    const normRow = await repo.getKickPollById('poll-norm');
+    expect(normRow?.targetJid).toBe('6280000000099@s.whatsapp.net');
+    expect(JSON.parse(normRow!.targetAliasesJson)).toEqual([
+      '6280000000099@s.whatsapp.net',
+      '999999@lid',
+    ]);
+
+    // Enforces UNIQUE index uq_kick_polls_group_target_msg (M3).
+    await expect(
+      repo.createKickPoll({
+        id: 'poll-dup-msg',
+        groupId: 'group-1',
+        groupJid: sampleGroup.groupJid,
+        targetJid: '6280000000077@s.whatsapp.net',
+        targetAliases: ['6280000000077@s.whatsapp.net'],
+        targetMessageId: 'vid-msg-1',
+        pollMessageSecret: secret,
+        kickOptionHash: 'hash-kick',
+        keepOptionHash: 'hash-keep',
+        expiresAt: 182_000,
+        createdAt: 1_100,
+      })
+    ).rejects.toThrow();
   });
 
-  it('rejects stale kick_poll_votes and tallies current votes accurately', async () => {
+  it('rejects stale/non-active kick_poll_votes atomically and normalizes voterJid', async () => {
     handle = await createDatabase(':memory:');
     const repo = new GuardRepository(handle.db);
     await repo.upsertGroup(sampleGroup, 100);
@@ -169,28 +212,39 @@ describe('GuardRepository (I3)', () => {
       createdAt: 1_000,
     });
 
+    // Missing poll must be rejected safely.
+    expect(
+      await repo.upsertKickPollVote({
+        pollId: 'poll-missing',
+        voterJid: '6280000000011@s.whatsapp.net',
+        choice: 'kick',
+        senderTimestampMs: 2_000,
+        updatedAt: 2_001,
+      })
+    ).toEqual({ updated: false });
+
     expect(
       await repo.upsertKickPollVote({
         pollId: 'poll-votes',
-        voterJid: '6280000000011@s.whatsapp.net',
+        voterJid: '6280000000011:3@s.whatsapp.net',
         choice: 'kick',
         senderTimestampMs: 2_000,
         updatedAt: 2_001,
       })
     ).toEqual({ updated: true });
 
-    // Stale vote with older senderTimestampMs must be ignored.
+    // Stale vote with older senderTimestampMs (even via different device suffix) must be ignored.
     expect(
       await repo.upsertKickPollVote({
         pollId: 'poll-votes',
-        voterJid: '6280000000011@s.whatsapp.net',
+        voterJid: '6280000000011:9@s.whatsapp.net',
         choice: 'keep',
         senderTimestampMs: 1_500,
         updatedAt: 2_500,
       })
     ).toEqual({ updated: false });
 
-    // Newer vote updates voter choice from kick -> keep.
+    // Newer vote updates voter choice from kick -> keep on the same normalized voter row.
     expect(
       await repo.upsertKickPollVote({
         pollId: 'poll-votes',
@@ -221,9 +275,33 @@ describe('GuardRepository (I3)', () => {
       kickVotes: 1,
       keepVotes: 1,
     });
+
+    // Votes arriving after resolution must be rejected (M1).
+    expect(
+      await repo.resolveKickPoll({
+        pollId: 'poll-votes',
+        status: 'kept',
+        kickVotes: 1,
+        keepVotes: 1,
+        resolvedAt: 4_000,
+      })
+    ).toBe(true);
+    expect(
+      await repo.upsertKickPollVote({
+        pollId: 'poll-votes',
+        voterJid: '6280000000014@s.whatsapp.net',
+        choice: 'kick',
+        senderTimestampMs: 5_000,
+        updatedAt: 5_001,
+      })
+    ).toEqual({ updated: false });
+    expect(await repo.tallyKickPollVotes('poll-votes')).toEqual({
+      kickVotes: 1,
+      keepVotes: 1,
+    });
   });
 
-  it('resolves kick polls atomically and idempotently', async () => {
+  it('resolves kick polls atomically, idempotently, and clears pollMessageSecret (N1)', async () => {
     handle = await createDatabase(':memory:');
     const repo = new GuardRepository(handle.db);
     await repo.upsertGroup(sampleGroup, 100);
@@ -240,6 +318,8 @@ describe('GuardRepository (I3)', () => {
       expiresAt: 200_000,
       createdAt: 1_000,
     });
+
+    expect(await repo.getKickPollSecret('poll-resolve')).toEqual(new Uint8Array([9, 8, 7]));
 
     const first = await repo.resolveKickPoll({
       pollId: 'poll-resolve',
@@ -264,7 +344,9 @@ describe('GuardRepository (I3)', () => {
     expect(row?.status).toBe('kicked');
     expect(row?.kickVotes).toBe(4);
     expect(row?.keepVotes).toBe(1);
+    expect(row?.pollMessageSecretB64).toBe('');
     expect(row?.resolvedAt).toBe(205_000);
+    expect(await repo.getKickPollSecret('poll-resolve')).toBeUndefined();
 
     expect(await repo.listActiveKickPolls()).toHaveLength(0);
     expect(await repo.hasActivePollForTarget('group-1', '6280000000077@s.whatsapp.net')).toBe(false);

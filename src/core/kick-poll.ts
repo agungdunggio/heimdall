@@ -356,7 +356,7 @@ export type KickPollOutcomeDecision =
   | { action: 'cancel_immune'; reason: ImmunityReason }
   | {
       action: 'keep';
-      reason: 'below_quorum' | 'keep_or_tie';
+      reason: 'group_disabled' | 'kick_poll_disabled' | 'below_quorum' | 'keep_or_tie';
       kickVotes: number;
       keepVotes: number;
       totalVotes: number;
@@ -392,6 +392,28 @@ export type KickPollOutcomeDecision =
 export function evaluateKickPollOutcome(
   input: EvaluateKickPollOutcomeInput
 ): KickPollOutcomeDecision {
+  const totalVotes = input.kickVotes + input.keepVotes;
+
+  // I1 defense-in-depth: fail closed if the group or kick-poll feature was disabled mid-poll.
+  if (!input.groupConfig.enabled) {
+    return {
+      action: 'keep',
+      reason: 'group_disabled',
+      kickVotes: input.kickVotes,
+      keepVotes: input.keepVotes,
+      totalVotes,
+    };
+  }
+  if (!input.groupConfig.kickPoll.enabled) {
+    return {
+      action: 'keep',
+      reason: 'kick_poll_disabled',
+      kickVotes: input.kickVotes,
+      keepVotes: input.keepVotes,
+      totalVotes,
+    };
+  }
+
   const immunity = evaluateSenderImmunity({
     senderJid: input.targetJid,
     senderAliases: input.targetAliases,
@@ -411,7 +433,6 @@ export function evaluateKickPollOutcome(
     };
   }
 
-  const totalVotes = input.kickVotes + input.keepVotes;
   if (totalVotes < input.groupConfig.kickPoll.minTotalVotes) {
     return {
       action: 'keep',
@@ -454,7 +475,8 @@ export function evaluateKickPollOutcome(
 
   const rateResult = input.kickRateLimiter.consume(
     input.groupConfig.groupJid,
-    input.now ?? Date.now()
+    input.now ?? Date.now(),
+    input.groupConfig.kickPoll.maxKicksPerHour
   );
   if (!rateResult.allowed) {
     return {
