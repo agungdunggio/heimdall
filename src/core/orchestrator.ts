@@ -5,7 +5,7 @@ import type {
   SelfCommandEvent,
 } from '../channels/types.js';
 import { formatPayloadSummary } from '../channels/whatsapp/inspect.js';
-import { stripDeviceSuffix } from '../channels/whatsapp/jid.js';
+import { BoundedFifoMap, stripDeviceSuffix } from '../channels/whatsapp/jid.js';
 import type { GroupConfig } from '../config/groups.js';
 import type { GuardRepository } from '../db/repository.js';
 import type { OwnerAlertNotifier } from '../notifications/telegram.js';
@@ -17,6 +17,10 @@ import {
   type SlidingWindowRateLimiter,
 } from './policy.js';
 
+export const DEFAULT_ALERT_COOLDOWN_MS = 15_000;
+export const DEFAULT_RATE_LIMIT_ALERT_COOLDOWN_MS = 60_000;
+export const DEFAULT_ALERT_COOLDOWN_CACHE_SIZE = 500;
+
 export interface GuardOrchestratorDeps {
   logger: Logger;
   repo: GuardRepository;
@@ -25,16 +29,55 @@ export interface GuardOrchestratorDeps {
   rateLimiter: SlidingWindowRateLimiter;
   groupConfigs: readonly GroupConfig[];
   alertNotifier: OwnerAlertNotifier;
+  alertCooldownMs?: number;
+  rateLimitAlertCooldownMs?: number;
 }
 
 export class GuardOrchestrator {
   private readonly groupConfigByJid = new Map<string, GroupConfig>();
   private readonly inFlightKeys = new Set<string>();
+  private readonly alertCooldowns = new BoundedFifoMap<
+    string,
+    { lastSentAt: number; suppressed: number }
+  >(DEFAULT_ALERT_COOLDOWN_CACHE_SIZE);
+  private readonly alertCooldownMs: number;
+  private readonly rateLimitAlertCooldownMs: number;
 
   constructor(private readonly deps: GuardOrchestratorDeps) {
+    this.alertCooldownMs = deps.alertCooldownMs ?? DEFAULT_ALERT_COOLDOWN_MS;
+    this.rateLimitAlertCooldownMs =
+      deps.rateLimitAlertCooldownMs ?? DEFAULT_RATE_LIMIT_ALERT_COOLDOWN_MS;
     for (const cfg of deps.groupConfigs) {
       this.groupConfigByJid.set(stripDeviceSuffix(cfg.groupJid), cfg);
     }
+  }
+
+  private async notifyWithCooldown(
+    key: string,
+    message: string,
+    now: number,
+    cooldownMs: number
+  ): Promise<void> {
+    if (cooldownMs <= 0) {
+      await this.deps.alertNotifier.notify(message);
+      return;
+    }
+
+    const entry = this.alertCooldowns.get(key);
+    if (entry && now - entry.lastSentAt < cooldownMs) {
+      entry.suppressed += 1;
+      this.deps.logger.debug(
+        { alertKey: key, suppressed: entry.suppressed },
+        'Suppressed duplicate owner alert during cooldown'
+      );
+      return;
+    }
+
+    const priorSuppressed = entry?.suppressed ?? 0;
+    this.alertCooldowns.set(key, { lastSentAt: now, suppressed: 0 });
+    const finalMessage =
+      priorSuppressed > 0 ? `${message} (+${priorSuppressed} suppressed)` : message;
+    await this.deps.alertNotifier.notify(finalMessage);
   }
 
   register(): void {
@@ -53,7 +96,8 @@ export class GuardOrchestrator {
         await this.deps.channel.sendOwnerAlert(reply);
       }
     } catch (err) {
-      this.deps.logger.error({ err }, 'Error handling Note-to-Self !guard command');
+      const errName = err instanceof Error ? err.name : 'Error';
+      this.deps.logger.error({ errName }, 'Error handling Note-to-Self !guard command');
       await this.deps.channel.sendOwnerAlert(
         'Heimdall encountered an internal error while processing that command.'
       );
@@ -197,8 +241,11 @@ export class GuardOrchestrator {
             payloadSummary,
             createdAt: now,
           });
-          await this.deps.alertNotifier.notify(
-            `[Heimdall SKIPPED] Group: ${groupConfig.displayName} | Rule: ${decision.rule} | Reason: admin metadata unavailable`
+          await this.notifyWithCooldown(
+            `${groupConfig.id}:skipped_admin_unavailable`,
+            `[Heimdall SKIPPED] Group: ${groupConfig.displayName} | Rule: ${decision.rule} | Reason: admin metadata unavailable`,
+            now,
+            this.rateLimitAlertCooldownMs
           );
           return;
         }
@@ -226,8 +273,11 @@ export class GuardOrchestrator {
             payloadSummary,
             createdAt: now,
           });
-          await this.deps.alertNotifier.notify(
-            `[Heimdall DRY-RUN] Group: ${groupConfig.displayName} | Rule: ${decision.rule} | ${payloadSummary}`
+          await this.notifyWithCooldown(
+            `${groupConfig.id}:dry_run:${decision.rule}`,
+            `[Heimdall DRY-RUN] Group: ${groupConfig.displayName} | Rule: ${decision.rule} | ${payloadSummary}`,
+            now,
+            this.alertCooldownMs
           );
           return;
         }
@@ -254,8 +304,11 @@ export class GuardOrchestrator {
             payloadSummary,
             createdAt: now,
           });
-          await this.deps.alertNotifier.notify(
-            `[Heimdall RATE-LIMIT] Group: ${groupConfig.displayName} | Rule: ${decision.rule} | Limit: ${decision.currentCount}/${decision.limitPerMin} per min`
+          await this.notifyWithCooldown(
+            `${groupConfig.id}:rate_limited`,
+            `[Heimdall RATE-LIMIT] Group: ${groupConfig.displayName} | Rule: ${decision.rule} | Limit: ${decision.currentCount}/${decision.limitPerMin} per min`,
+            now,
+            this.rateLimitAlertCooldownMs
           );
           return;
         }
@@ -284,8 +337,11 @@ export class GuardOrchestrator {
               payloadSummary,
               createdAt: now,
             });
-            await this.deps.alertNotifier.notify(
-              `[Heimdall DELETE FAILED] Group: ${groupConfig.displayName} | Rule: ${decision.rule} | Error: ${errName}`
+            await this.notifyWithCooldown(
+              `${groupConfig.id}:delete_failed`,
+              `[Heimdall DELETE FAILED] Group: ${groupConfig.displayName} | Rule: ${decision.rule} | Error: ${errName}`,
+              now,
+              this.rateLimitAlertCooldownMs
             );
             return;
           }
@@ -319,8 +375,11 @@ export class GuardOrchestrator {
             'Deleted offending group message'
           );
 
-          await this.deps.alertNotifier.notify(
-            `[Heimdall DELETED] Group: ${groupConfig.displayName} | Rule: ${decision.rule} | Strike: ${strikeLabel}`
+          await this.notifyWithCooldown(
+            `${groupConfig.id}:deleted:${decision.rule}`,
+            `[Heimdall DELETED] Group: ${groupConfig.displayName} | Rule: ${decision.rule} | Strike: ${strikeLabel}`,
+            now,
+            this.alertCooldownMs
           );
           return;
         }

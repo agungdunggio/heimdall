@@ -238,6 +238,36 @@ describe('WhatsAppGroupAdapter (I1, I2, I3, I4)', () => {
     expect(failed.status).toBe('unavailable');
   });
 
+  it('clears groupAdminCache and refreshes ownJids on handleConnectionOpen (I2)', async () => {
+    const adapter = new WhatsAppGroupAdapter({
+      authDir: './data/test-auth',
+      whitelistedGroupJids: [WHITELISTED_GROUP],
+      logger: pino({ level: 'silent' }),
+      adminCacheTtlMs: 60_000,
+    });
+    const sock = createMockSocket();
+    adapter.attachSocketForTest(sock, [OWN_PN]);
+
+    const first = await adapter.getGroupAdmins(WHITELISTED_GROUP, 1_000);
+    expect(first.status).toBe('ready');
+    expect(sock.groupMetadata).toHaveBeenCalledTimes(1);
+
+    adapter.handleConnectionOpen({
+      id: '6280000000000:7@s.whatsapp.net',
+      lid: '222222:3@lid',
+    });
+
+    expect([...adapter.getOwnJids()]).toEqual([
+      '6280000000000@s.whatsapp.net',
+      '222222@lid',
+    ]);
+
+    // Within original TTL, reconnect must still trigger a fresh groupMetadata call.
+    const afterReconnect = await adapter.getGroupAdmins(WHITELISTED_GROUP, 2_000);
+    expect(afterReconnect.status).toBe('ready');
+    expect(sock.groupMetadata).toHaveBeenCalledTimes(2);
+  });
+
   it('records botRevokedIds before sending deleteMessage and blocks non-whitelisted deletes', async () => {
     const adapter = new WhatsAppGroupAdapter({
       authDir: './data/test-auth',

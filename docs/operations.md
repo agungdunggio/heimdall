@@ -53,7 +53,16 @@ docker compose logs -f
 - `./data:/app/data` (WhatsApp session auth + SQLite database)
 - `./config:/app/config:ro` (read-only group whitelist)
 
-Hardening flags enabled: `restart: unless-stopped`, `no-new-privileges:true`, `cap_drop: [ALL]`, non-root `node` user.
+Hardening flags enabled: `restart: unless-stopped`, `no-new-privileges:true`, `cap_drop: [ALL]`, `read_only: true`, `tmpfs: [/tmp:noexec,nosuid,size=32m]`, `mem_limit: 256m`, `pids_limit: 64`, non-root `node` user.
+
+Restrict host permissions on runtime secrets, session auth, and the database before starting:
+
+```bash
+chmod 600 .env config/groups.json data/heimdall.db
+chmod 700 data data/auth
+```
+
+For 24/7 production, keep `REVOKE_RATE_LIMIT_PER_MIN` within a conservative range (`10`–`40`) to prevent runaway revoke loops or WhatsApp throttling (`I3`).
 
 ## 5. 24/7 Hosting Options
 
