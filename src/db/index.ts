@@ -51,6 +51,35 @@ const INIT_STATEMENTS = [
     value TEXT NOT NULL,
     updated_at INTEGER NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS kick_polls (
+    id TEXT PRIMARY KEY NOT NULL,
+    group_id TEXT NOT NULL REFERENCES groups(id) ON DELETE CASCADE,
+    group_jid TEXT NOT NULL,
+    target_jid TEXT NOT NULL,
+    target_aliases_json TEXT NOT NULL,
+    target_message_id TEXT NOT NULL,
+    target_message_participant TEXT,
+    poll_message_secret_b64 TEXT NOT NULL,
+    kick_option_hash TEXT NOT NULL,
+    keep_option_hash TEXT NOT NULL,
+    status TEXT NOT NULL,
+    kick_votes INTEGER NOT NULL DEFAULT 0,
+    keep_votes INTEGER NOT NULL DEFAULT 0,
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    resolved_at INTEGER
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_kick_polls_status_expires ON kick_polls (status, expires_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_kick_polls_group_target_msg ON kick_polls (group_id, target_message_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_kick_polls_group_target_status ON kick_polls (group_id, target_jid, status)`,
+  `CREATE TABLE IF NOT EXISTS kick_poll_votes (
+    poll_id TEXT NOT NULL REFERENCES kick_polls(id) ON DELETE CASCADE,
+    voter_jid TEXT NOT NULL,
+    choice TEXT NOT NULL,
+    sender_timestamp_ms INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+  )`,
+  `CREATE UNIQUE INDEX IF NOT EXISTS uq_kick_poll_votes_poll_voter ON kick_poll_votes (poll_id, voter_jid)`,
 ];
 
 export async function createDatabase(databaseUrl: string): Promise<DatabaseHandle> {

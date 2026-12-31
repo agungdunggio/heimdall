@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import type { GroupConfig } from '../src/config/groups.js';
+import { DEFAULT_KICK_POLL_CONFIG, type GroupConfig } from '../src/config/groups.js';
 import { ControlService } from '../src/core/control.js';
 import { createDatabase, type DatabaseHandle } from '../src/db/index.js';
 import { GuardRepository } from '../src/db/repository.js';
@@ -19,6 +19,7 @@ const groupConfigs: GroupConfig[] = [
       blockAudioStickers: true,
       auditUnknownStickers: true,
     },
+    kickPoll: DEFAULT_KICK_POLL_CONFIG,
     exemptAdmins: true,
     exemptSenders: [],
     strikeThreshold: 3,

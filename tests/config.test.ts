@@ -1,7 +1,7 @@
 import { Writable } from 'node:stream';
 import { describe, expect, it } from 'vitest';
 import { loadEnv } from '../src/config/env.js';
-import { parseGroupsConfig } from '../src/config/groups.js';
+import { DEFAULT_KICK_POLL_CONFIG, parseGroupsConfig } from '../src/config/groups.js';
 import { createLogger, LOGGER_REDACT_PATHS } from '../src/config/logger.js';
 
 describe('env config', () => {
@@ -82,6 +82,60 @@ describe('groups config', () => {
     expect(() =>
       parseGroupsConfig([validGroup, { ...validGroup, id: 'group-2' }])
     ).toThrow(/Duplicate groupJid/);
+  });
+
+  it('applies DEFAULT_KICK_POLL_CONFIG when kickPoll is omitted', () => {
+    const parsed = parseGroupsConfig([validGroup]);
+    expect(parsed[0]!.kickPoll).toEqual(DEFAULT_KICK_POLL_CONFIG);
+  });
+
+  it('parses custom kickPoll settings and validates bounds', () => {
+    const parsed = parseGroupsConfig([
+      {
+        ...validGroup,
+        kickPoll: {
+          enabled: false,
+          minReporters: 3,
+          adminSingleTrigger: false,
+          durationSeconds: 300,
+          minTotalVotes: 7,
+          maxMessageAgeSeconds: 600,
+          maxKicksPerHour: 2,
+          reporterCooldownSeconds: 120,
+          deleteVideoOnKick: false,
+        },
+      },
+    ]);
+    expect(parsed[0]!.kickPoll).toEqual({
+      enabled: false,
+      minReporters: 3,
+      adminSingleTrigger: false,
+      durationSeconds: 300,
+      minTotalVotes: 7,
+      maxMessageAgeSeconds: 600,
+      maxKicksPerHour: 2,
+      reporterCooldownSeconds: 120,
+      deleteVideoOnKick: false,
+    });
+
+    expect(() =>
+      parseGroupsConfig([{ ...validGroup, kickPoll: { minReporters: 0 } }])
+    ).toThrow();
+    expect(() =>
+      parseGroupsConfig([{ ...validGroup, kickPoll: { durationSeconds: 29 } }])
+    ).toThrow();
+    expect(() =>
+      parseGroupsConfig([{ ...validGroup, kickPoll: { minTotalVotes: 101 } }])
+    ).toThrow();
+    expect(() =>
+      parseGroupsConfig([{ ...validGroup, kickPoll: { maxMessageAgeSeconds: 59 } }])
+    ).toThrow();
+    expect(() =>
+      parseGroupsConfig([{ ...validGroup, kickPoll: { maxKicksPerHour: 21 } }])
+    ).toThrow();
+    expect(() =>
+      parseGroupsConfig([{ ...validGroup, kickPoll: { reporterCooldownSeconds: -1 } }])
+    ).toThrow();
   });
 });
 

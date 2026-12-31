@@ -54,7 +54,56 @@ export const guardState = sqliteTable('guard_state', {
   updatedAt: integer('updated_at').notNull(),
 });
 
+export const kickPolls = sqliteTable(
+  'kick_polls',
+  {
+    id: text('id').primaryKey(),
+    groupId: text('group_id')
+      .notNull()
+      .references(() => groups.id, { onDelete: 'cascade' }),
+    groupJid: text('group_jid').notNull(),
+    targetJid: text('target_jid').notNull(),
+    targetAliasesJson: text('target_aliases_json').notNull(),
+    targetMessageId: text('target_message_id').notNull(),
+    targetMessageParticipant: text('target_message_participant'),
+    pollMessageSecretB64: text('poll_message_secret_b64').notNull(),
+    kickOptionHash: text('kick_option_hash').notNull(),
+    keepOptionHash: text('keep_option_hash').notNull(),
+    status: text('status').notNull(),
+    kickVotes: integer('kick_votes').notNull().default(0),
+    keepVotes: integer('keep_votes').notNull().default(0),
+    expiresAt: integer('expires_at').notNull(),
+    createdAt: integer('created_at').notNull(),
+    resolvedAt: integer('resolved_at'),
+  },
+  (table) => [
+    index('idx_kick_polls_status_expires').on(table.status, table.expiresAt),
+    index('idx_kick_polls_group_target_msg').on(table.groupId, table.targetMessageId),
+    index('idx_kick_polls_group_target_status').on(
+      table.groupId,
+      table.targetJid,
+      table.status
+    ),
+  ]
+);
+
+export const kickPollVotes = sqliteTable(
+  'kick_poll_votes',
+  {
+    pollId: text('poll_id')
+      .notNull()
+      .references(() => kickPolls.id, { onDelete: 'cascade' }),
+    voterJid: text('voter_jid').notNull(),
+    choice: text('choice').notNull(),
+    senderTimestampMs: integer('sender_timestamp_ms').notNull(),
+    updatedAt: integer('updated_at').notNull(),
+  },
+  (table) => [uniqueIndex('uq_kick_poll_votes_poll_voter').on(table.pollId, table.voterJid)]
+);
+
 export type GroupRow = typeof groups.$inferSelect;
 export type ModerationEventRow = typeof moderationEvents.$inferSelect;
 export type MemberStrikeRow = typeof memberStrikes.$inferSelect;
 export type GuardStateRow = typeof guardState.$inferSelect;
+export type KickPollRow = typeof kickPolls.$inferSelect;
+export type KickPollVoteRow = typeof kickPollVotes.$inferSelect;

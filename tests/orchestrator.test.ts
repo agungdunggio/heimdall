@@ -6,7 +6,7 @@ import type {
   GroupChannelAdapter,
   IncomingGroupMessage,
 } from '../src/channels/types.js';
-import type { GroupConfig } from '../src/config/groups.js';
+import { DEFAULT_KICK_POLL_CONFIG, type GroupConfig } from '../src/config/groups.js';
 import { ControlService } from '../src/core/control.js';
 import { GuardOrchestrator } from '../src/core/orchestrator.js';
 import { SlidingWindowRateLimiter } from '../src/core/policy.js';
@@ -27,6 +27,7 @@ const groupConfig: GroupConfig = {
     blockAudioStickers: true,
     auditUnknownStickers: true,
   },
+  kickPoll: DEFAULT_KICK_POLL_CONFIG,
   exemptAdmins: true,
   exemptSenders: [],
   strikeThreshold: 3,
