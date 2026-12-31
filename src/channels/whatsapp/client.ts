@@ -1,5 +1,6 @@
 import { mkdirSync } from 'node:fs';
 import {
+  cleanMessage,
   decodeMessageNode,
   DisconnectReason,
   fetchLatestBaileysVersion,
@@ -223,12 +224,13 @@ export class WhatsAppGroupAdapter implements GroupChannelAdapter {
     // Record before sending so any echoed protocol revoke event never re-enters detection (I3).
     this.botRevokedIds.add(key.id);
 
+    const cleanParticipant = key.participant ? stripDeviceSuffix(key.participant) : undefined;
     const sent = await this.sock.sendMessage(cleanGroupJid, {
       delete: {
         remoteJid: cleanGroupJid,
         id: key.id,
         fromMe: key.fromMe,
-        ...(key.participant ? { participant: key.participant } : {}),
+        ...(cleanParticipant ? { participant: cleanParticipant } : {}),
       },
     });
     const sentId = sent?.key?.id;
@@ -444,11 +446,10 @@ export class WhatsAppGroupAdapter implements GroupChannelAdapter {
       return;
     }
 
-    const { fullMessage } = decodeMessageNode(
-      node,
-      this.sock.user?.id ?? this.sock.authState?.creds?.me?.id ?? '',
-      this.sock.user?.lid ?? this.sock.authState?.creds?.me?.lid ?? ''
-    );
+    const meId = this.sock.user?.id ?? this.sock.authState?.creds?.me?.id ?? '';
+    const meLid = this.sock.user?.lid ?? this.sock.authState?.creds?.me?.lid ?? '';
+    const { fullMessage } = decodeMessageNode(node, meId, meLid);
+    cleanMessage(fullMessage, meId, meLid);
 
     if (isViewOnceUnavailable) {
       (fullMessage.key as { isViewOnce?: boolean }).isViewOnce = true;
@@ -529,7 +530,7 @@ export class WhatsAppGroupAdapter implements GroupChannelAdapter {
       return;
     }
 
-    const rawParticipant = msg.key.participant ?? msg.participant ?? undefined;
+    const rawParticipant = msg.key.participant || msg.participant || undefined;
     const rawParticipantAlt = msg.key.participantAlt ?? undefined;
     const senderJid = isFromMe
       ? this.getPrimaryOwnerJid() ?? (rawParticipant ? stripDeviceSuffix(rawParticipant) : 'self')
@@ -546,11 +547,12 @@ export class WhatsAppGroupAdapter implements GroupChannelAdapter {
     const tsSec = typeof tsRaw === 'number' ? tsRaw : Number(tsRaw ?? 0);
     const timestamp = Number.isFinite(tsSec) && tsSec > 0 ? tsSec * 1000 : Date.now();
 
+    const cleanParticipant = rawParticipant ? stripDeviceSuffix(rawParticipant) : undefined;
     const deleteKey: GroupMessageKey = {
       remoteJid: cleanRemoteJid,
       id: messageId,
       fromMe: isFromMe,
-      ...(rawParticipant ? { participant: rawParticipant } : {}),
+      ...(cleanParticipant ? { participant: cleanParticipant } : {}),
     };
 
     await this.handlers.onGroupMessage?.({
