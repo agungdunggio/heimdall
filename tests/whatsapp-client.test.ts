@@ -162,6 +162,60 @@ describe('WhatsAppGroupAdapter (I1, I2, I3, I4)', () => {
     expect(onGroupMessage).toHaveBeenCalledTimes(1);
   });
 
+  it('normalizes device-suffixed @lid and @s.whatsapp.net participants on raw view_once stanzas', async () => {
+    const adapter = new WhatsAppGroupAdapter({
+      authDir: './data/test-auth',
+      whitelistedGroupJids: [WHITELISTED_GROUP],
+      logger: pino({ level: 'silent' }),
+    });
+    const sock = createMockSocket();
+    adapter.attachSocketForTest(sock, [OWN_PN]);
+
+    const onGroupMessage = vi.fn();
+    adapter.setHandlers({ onGroupMessage });
+
+    const lidNode: BinaryNode = {
+      tag: 'message',
+      attrs: {
+        from: WHITELISTED_GROUP,
+        participant: '123456789:14@lid',
+        id: 'vo-lid-device',
+        t: '1700000000',
+        mediatype: 'video',
+      },
+      content: [{ tag: 'unavailable', attrs: { type: 'view_once' } }],
+    };
+
+    const pnNode: BinaryNode = {
+      tag: 'message',
+      attrs: {
+        from: WHITELISTED_GROUP,
+        participant: '6281234567890:3@s.whatsapp.net',
+        id: 'vo-pn-device',
+        t: '1700000001',
+        mediatype: 'image',
+      },
+      content: [{ tag: 'unavailable', attrs: { type: 'view_once' } }],
+    };
+
+    await adapter.handleRawMessageNode(lidNode);
+    await adapter.handleRawMessageNode(pnNode);
+
+    expect(onGroupMessage).toHaveBeenCalledTimes(2);
+    expect(onGroupMessage.mock.calls[0]?.[0]?.deleteKey).toEqual({
+      remoteJid: WHITELISTED_GROUP,
+      id: 'vo-lid-device',
+      fromMe: false,
+      participant: '123456789@lid',
+    });
+    expect(onGroupMessage.mock.calls[1]?.[0]?.deleteKey).toEqual({
+      remoteJid: WHITELISTED_GROUP,
+      id: 'vo-pn-device',
+      fromMe: false,
+      participant: '6281234567890@s.whatsapp.net',
+    });
+  });
+
   it('caches group admin metadata with TTL and fails closed on error (I2)', async () => {
     const adapter = new WhatsAppGroupAdapter({
       authDir: './data/test-auth',
@@ -214,6 +268,36 @@ describe('WhatsAppGroupAdapter (I1, I2, I3, I4)', () => {
         id: 'm-offense',
         fromMe: false,
         participant: '6280000000055@s.whatsapp.net',
+      },
+    });
+
+    await adapter.deleteMessage(WHITELISTED_GROUP, {
+      remoteJid: WHITELISTED_GROUP,
+      id: 'm-offense-lid-device',
+      fromMe: false,
+      participant: '123456789:14@lid',
+    });
+    expect(sock.sendMessage).toHaveBeenCalledWith(WHITELISTED_GROUP, {
+      delete: {
+        remoteJid: WHITELISTED_GROUP,
+        id: 'm-offense-lid-device',
+        fromMe: false,
+        participant: '123456789@lid',
+      },
+    });
+
+    await adapter.deleteMessage(WHITELISTED_GROUP, {
+      remoteJid: WHITELISTED_GROUP,
+      id: 'm-offense-pn-device',
+      fromMe: false,
+      participant: '6281234567890:3@s.whatsapp.net',
+    });
+    expect(sock.sendMessage).toHaveBeenCalledWith(WHITELISTED_GROUP, {
+      delete: {
+        remoteJid: WHITELISTED_GROUP,
+        id: 'm-offense-pn-device',
+        fromMe: false,
+        participant: '6281234567890@s.whatsapp.net',
       },
     });
   });
