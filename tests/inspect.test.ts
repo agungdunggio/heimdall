@@ -150,4 +150,198 @@ describe('inspectWhatsAppMessage (I4, I6)', () => {
     expect(JSON.stringify(inspected)).not.toContain('super secret text');
     expect(extractNoteToSelfCommandText(msg)).toBe('super secret text');
   });
+
+  it('detects audioStickerMessage wrapper with inner stickerMessage, without audioMessage, and when empty', () => {
+    const withSticker = inspectWhatsAppMessage(
+      makeMsg({
+        audioStickerMessage: {
+          message: {
+            stickerMessage: { mimetype: 'image/webp', isAnimated: true },
+          },
+        },
+      })
+    );
+    expect(withSticker.kind).toBe('sticker');
+    expect(withSticker.isSticker).toBe(true);
+    expect(withSticker.hasMedia).toBe(true);
+    expect(withSticker.isAnimatedSticker).toBe(true);
+    expect(withSticker.hasAudioStickerIndicator).toBe(true);
+    expect(withSticker.audioStickerReason).toBe('audio_sticker_wrapper');
+    expect(withSticker.wrapperChain).toEqual(['audioStickerMessage']);
+
+    const withEmbedded = inspectWhatsAppMessage(
+      makeMsg({
+        audioStickerMessage: {
+          message: {
+            stickerMessage: { mimetype: 'image/webp', audioMessage: { mimetype: 'audio/ogg' } },
+          },
+        },
+      })
+    );
+    expect(withEmbedded.hasAudioStickerIndicator).toBe(true);
+    expect(withEmbedded.audioStickerReason).toBe('audio_sticker_wrapper');
+
+    const emptyWrapper = inspectWhatsAppMessage(
+      makeMsg({ audioStickerMessage: {} })
+    );
+    expect(emptyWrapper.kind).toBe('sticker');
+    expect(emptyWrapper.isSticker).toBe(true);
+    expect(emptyWrapper.hasAudioStickerIndicator).toBe(true);
+    expect(emptyWrapper.audioStickerReason).toBe('audio_sticker_wrapper');
+    expect(emptyWrapper.wrapperChain).toEqual(['audioStickerMessage']);
+  });
+
+  it('detects audioStickerHint from unavailable stanza even without message content', () => {
+    const hinted = inspectWhatsAppMessage(makeMsg(undefined), undefined, true);
+    expect(hinted.kind).toBe('sticker');
+    expect(hinted.isSticker).toBe(true);
+    expect(hinted.hasMedia).toBe(true);
+    expect(hinted.hasAudioStickerIndicator).toBe(true);
+    expect(hinted.audioStickerReason).toBe('unavailable_audio_sticker_stanza');
+  });
+
+  it('detects audioStickerPackMessage with inner pack and when empty', () => {
+    const withPack = inspectWhatsAppMessage(
+      makeMsg({
+        audioStickerPackMessage: {
+          message: {
+            stickerPackMessage: {
+              name: 'private pack name',
+              caption: 'private caption',
+              stickers: [{ isAnimated: true }],
+              fileLength: 2048,
+            },
+          },
+        },
+      })
+    );
+    expect(withPack.kind).toBe('sticker');
+    expect(withPack.isSticker).toBe(true);
+    expect(withPack.hasMedia).toBe(true);
+    expect(withPack.isAnimatedSticker).toBe(true);
+    expect(withPack.hasAudioStickerIndicator).toBe(true);
+    expect(withPack.audioStickerReason).toBe('audio_sticker_pack_wrapper');
+    expect(withPack.wrapperChain).toEqual(['audioStickerPackMessage']);
+    expect(withPack.fileLengthBytes).toBe(2048);
+    expect(withPack.hasCaption).toBe(true);
+    expect(JSON.stringify(withPack)).not.toContain('private pack name');
+    expect(JSON.stringify(withPack)).not.toContain('private caption');
+
+    const emptyPack = inspectWhatsAppMessage(makeMsg({ audioStickerPackMessage: {} }));
+    expect(emptyPack.kind).toBe('sticker');
+    expect(emptyPack.isSticker).toBe(true);
+    expect(emptyPack.hasAudioStickerIndicator).toBe(true);
+    expect(emptyPack.audioStickerReason).toBe('audio_sticker_pack_wrapper');
+  });
+
+  it('detects lottieStickerMessage wrapper with inner stickerMessage and when empty', () => {
+    const wrapped = inspectWhatsAppMessage(
+      makeMsg({
+        lottieStickerMessage: {
+          message: {
+            stickerMessage: { mimetype: 'application/was', isLottie: false },
+          },
+        },
+      })
+    );
+    expect(wrapped.kind).toBe('sticker');
+    expect(wrapped.isSticker).toBe(true);
+    expect(wrapped.isLottieSticker).toBe(true);
+    expect(wrapped.wrapperChain).toEqual(['lottieStickerMessage']);
+
+    const emptyLottie = inspectWhatsAppMessage(makeMsg({ lottieStickerMessage: {} }));
+    expect(emptyLottie.kind).toBe('sticker');
+    expect(emptyLottie.isSticker).toBe(true);
+    expect(emptyLottie.hasMedia).toBe(true);
+    expect(emptyLottie.isLottieSticker).toBe(true);
+    expect(emptyLottie.wrapperChain).toEqual(['lottieStickerMessage']);
+  });
+
+  it('unwraps spoilerMessage and handles conditionalRevealMessage safely', () => {
+    const spoilerImg = inspectWhatsAppMessage(
+      makeMsg({ spoilerMessage: { message: { imageMessage: { mimetype: 'image/jpeg' } } } })
+    );
+    expect(spoilerImg.kind).toBe('image');
+    expect(spoilerImg.wrapperChain).toEqual(['spoilerMessage']);
+
+    const spoilerVo = inspectWhatsAppMessage(
+      makeMsg({
+        spoilerMessage: {
+          message: {
+            viewOnceMessageV2: { message: { videoMessage: { mimetype: 'video/mp4', seconds: 3 } } },
+          },
+        },
+      })
+    );
+    expect(spoilerVo.isViewOnce).toBe(true);
+    expect(spoilerVo.viewOnceMedia).toBe('video');
+    expect(spoilerVo.wrapperChain).toEqual(['spoilerMessage', 'viewOnceMessageV2']);
+
+    const spoilerAudioSticker = inspectWhatsAppMessage(
+      makeMsg({ spoilerMessage: { message: { audioStickerMessage: {} } } })
+    );
+    expect(spoilerAudioSticker.kind).toBe('sticker');
+    expect(spoilerAudioSticker.hasAudioStickerIndicator).toBe(true);
+    expect(spoilerAudioSticker.wrapperChain).toEqual(['spoilerMessage', 'audioStickerMessage']);
+
+    const encryptedConditional = inspectWhatsAppMessage(
+      makeMsg({
+        conditionalRevealMessage: {
+          encPayload: new Uint8Array([1, 2, 3]),
+          encIv: new Uint8Array([4, 5, 6]),
+          revealKeyId: 'k1',
+        },
+      })
+    );
+    expect(encryptedConditional.kind).toBe('unknown');
+    expect(encryptedConditional.topLevelKeys).toEqual(['conditionalRevealMessage']);
+    expect(encryptedConditional.wrapperChain).toEqual([]);
+
+    const nestedConditional = inspectWhatsAppMessage(
+      makeMsg({
+        conditionalRevealMessage: {
+          message: { imageMessage: { mimetype: 'image/png' } },
+        } as never,
+      })
+    );
+    expect(nestedConditional.kind).toBe('image');
+    expect(nestedConditional.wrapperChain).toEqual(['conditionalRevealMessage']);
+  });
+
+  it('detects stickerPackMessage with and without embedded sticker audio and strips PII', () => {
+    const plainPack = inspectWhatsAppMessage(
+      makeMsg({
+        stickerPackMessage: {
+          name: 'secret pack',
+          publisher: 'secret publisher',
+          packDescription: 'secret desc',
+          stickers: [{ fileName: 'a.webp', isAnimated: false, emojis: ['😀'], accessibilityLabel: 'lbl' }],
+          stickerPackSize: 4096,
+        },
+      })
+    );
+    expect(plainPack.kind).toBe('sticker');
+    expect(plainPack.isSticker).toBe(true);
+    expect(plainPack.hasMedia).toBe(true);
+    expect(plainPack.hasAudioStickerIndicator).toBe(false);
+    expect(plainPack.fileLengthBytes).toBe(4096);
+    expect(JSON.stringify(plainPack)).not.toContain('secret pack');
+    expect(JSON.stringify(plainPack)).not.toContain('secret publisher');
+    expect(JSON.stringify(plainPack)).not.toContain('secret desc');
+    expect(JSON.stringify(plainPack)).not.toContain('a.webp');
+    expect(JSON.stringify(plainPack)).not.toContain('lbl');
+
+    const audioPack = inspectWhatsAppMessage(
+      makeMsg({
+        stickerPackMessage: {
+          stickers: [{ audio: { mimetype: 'audio/ogg' }, isLottie: true }],
+        },
+      })
+    );
+    expect(audioPack.kind).toBe('sticker');
+    expect(audioPack.isSticker).toBe(true);
+    expect(audioPack.isLottieSticker).toBe(true);
+    expect(audioPack.hasAudioStickerIndicator).toBe(true);
+    expect(audioPack.audioStickerReason).toBe('sticker_pack_embedded_audio');
+  });
 });

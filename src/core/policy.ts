@@ -23,7 +23,7 @@ export type PolicyDecision =
     }
   | {
       action: 'audit_only';
-      reason: 'unknown_sticker_audit' | 'audit_mode_media';
+      reason: 'unknown_sticker_audit' | 'audit_mode_media' | 'audit_mode_unknown';
     }
   | {
       action: 'skip_immune';
@@ -209,12 +209,19 @@ export function shouldAuditPayload(
   payload: InspectedPayload,
   rules: GroupRulesConfig,
   globalAuditMode: boolean
-): 'unknown_sticker_audit' | 'audit_mode_media' | undefined {
+): 'unknown_sticker_audit' | 'audit_mode_media' | 'audit_mode_unknown' | undefined {
   if (rules.auditUnknownStickers && payload.isSticker && !payload.hasAudioStickerIndicator) {
     return 'unknown_sticker_audit';
   }
   if (globalAuditMode && payload.hasMedia) {
     return 'audit_mode_media';
+  }
+  if (
+    globalAuditMode &&
+    payload.kind === 'unknown' &&
+    (payload.topLevelKeys.length > 0 || payload.wrapperChain.length > 0)
+  ) {
+    return 'audit_mode_unknown';
   }
   return undefined;
 }

@@ -1,7 +1,8 @@
+import { Writable } from 'node:stream';
 import type { BinaryNode, WAMessage, WASocket } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import { describe, expect, it, vi } from 'vitest';
-import { WhatsAppGroupAdapter } from '../src/channels/whatsapp/client.js';
+import { createBaileysLogger, WhatsAppGroupAdapter } from '../src/channels/whatsapp/client.js';
 import { BoundedFifoMap, BoundedFifoSet } from '../src/channels/whatsapp/jid.js';
 
 const WHITELISTED_GROUP = '120363000000000001@g.us';
@@ -215,5 +216,133 @@ describe('WhatsAppGroupAdapter (I1, I2, I3, I4)', () => {
         participant: '6280000000055@s.whatsapp.net',
       },
     });
+  });
+
+  it('decodes raw <unavailable type="*audio_sticker*"/> stanzas in whitelisted groups and ignores non-whitelisted/DMs', async () => {
+    const adapter = new WhatsAppGroupAdapter({
+      authDir: './data/test-auth',
+      whitelistedGroupJids: [WHITELISTED_GROUP],
+      logger: pino({ level: 'silent' }),
+    });
+    const sock = createMockSocket();
+    adapter.attachSocketForTest(sock, [OWN_PN]);
+
+    const onGroupMessage = vi.fn();
+    adapter.setHandlers({ onGroupMessage });
+
+    const audioStickerNode: BinaryNode = {
+      tag: 'message',
+      attrs: {
+        from: WHITELISTED_GROUP,
+        participant: '6280000000055@s.whatsapp.net',
+        id: 'as-stanza-1',
+        t: '1700000000',
+      },
+      content: [
+        {
+          tag: 'unavailable',
+          attrs: { type: 'audio_sticker_fanout' },
+        },
+      ],
+    };
+
+    await adapter.handleRawMessageNode(audioStickerNode);
+    await adapter.handleRawMessageNode(audioStickerNode); // dedup
+
+    expect(onGroupMessage).toHaveBeenCalledTimes(1);
+    const payload = onGroupMessage.mock.calls[0]?.[0]?.payload;
+    expect(payload?.kind).toBe('sticker');
+    expect(payload?.isSticker).toBe(true);
+    expect(payload?.hasAudioStickerIndicator).toBe(true);
+    expect(payload?.audioStickerReason).toBe('unavailable_audio_sticker_stanza');
+
+    // Non-whitelisted group and DM must be dropped.
+    await adapter.handleRawMessageNode({
+      ...audioStickerNode,
+      attrs: { ...audioStickerNode.attrs, from: OTHER_GROUP, id: 'as-other' },
+    });
+    await adapter.handleRawMessageNode({
+      ...audioStickerNode,
+      attrs: { ...audioStickerNode.attrs, from: '6280000000055@s.whatsapp.net', id: 'as-dm' },
+    });
+    expect(onGroupMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('logs sanitized metadata for other <unavailable> stanzas only inside whitelisted groups', async () => {
+    const chunks: string[] = [];
+    const sink = new Writable({
+      write(chunk, _enc, cb) {
+        chunks.push(chunk.toString());
+        cb();
+      },
+    });
+    const logger = pino({ level: 'info' }, sink);
+
+    const adapter = new WhatsAppGroupAdapter({
+      authDir: './data/test-auth',
+      whitelistedGroupJids: [WHITELISTED_GROUP],
+      logger,
+    });
+    const sock = createMockSocket();
+    adapter.attachSocketForTest(sock, [OWN_PN]);
+
+    const onGroupMessage = vi.fn();
+    adapter.setHandlers({ onGroupMessage });
+
+    const otherUnavailable: BinaryNode = {
+      tag: 'message',
+      attrs: {
+        from: WHITELISTED_GROUP,
+        participant: '6280000000055@s.whatsapp.net',
+        id: 'unavail-1',
+        mediatype: 'sticker',
+      },
+      content: [
+        { tag: 'unavailable', attrs: { type: 'bot_unavailable_fanout' } },
+        { tag: 'meta', attrs: {} },
+      ],
+    };
+
+    await adapter.handleRawMessageNode(otherUnavailable);
+    await adapter.handleRawMessageNode({
+      ...otherUnavailable,
+      attrs: { ...otherUnavailable.attrs, from: OTHER_GROUP, id: 'unavail-other' },
+    });
+    await adapter.handleRawMessageNode({
+      ...otherUnavailable,
+      attrs: { ...otherUnavailable.attrs, from: '6280000000055@s.whatsapp.net', id: 'unavail-dm' },
+    });
+
+    expect(onGroupMessage).not.toHaveBeenCalled();
+    const lines = chunks.join('').trim().split('\n').filter(Boolean);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain('bot_unavailable_fanout');
+    expect(lines[0]).toContain('sticker');
+    expect(lines[0]).toContain('meta');
+    expect(lines[0]).not.toContain(WHITELISTED_GROUP);
+    expect(lines[0]).not.toContain('6280000000055@s.whatsapp.net');
+    expect(lines[0]).not.toContain(OTHER_GROUP);
+  });
+
+  it('creates Baileys child logger with level option set to warn', () => {
+    const chunks: string[] = [];
+    const sink = new Writable({
+      write(chunk, _enc, cb) {
+        chunks.push(chunk.toString());
+        cb();
+      },
+    });
+    const baseLogger = pino({ level: 'debug' }, sink);
+    const baileysLogger = createBaileysLogger(baseLogger);
+
+    baileysLogger.info('should be suppressed');
+    baileysLogger.warn('should be emitted');
+
+    const lines = chunks.join('').trim().split('\n').filter(Boolean);
+    expect(lines).toHaveLength(1);
+    const parsed = JSON.parse(lines[0]!) as { module?: string; level?: number; msg?: string };
+    expect(parsed.module).toBe('baileys');
+    expect(parsed.level).toBe(40);
+    expect(parsed.msg).toBe('should be emitted');
   });
 });

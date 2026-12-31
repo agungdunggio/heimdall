@@ -10,6 +10,8 @@ const AUDIO_FIELD_PATTERN = /audio|sound|voice/i;
 export interface UnwrappedMessageMeta {
   content?: RawMessageContent;
   isViewOnceWrapper: boolean;
+  audioStickerWrapper?: 'audioStickerMessage' | 'audioStickerPackMessage';
+  isLottieStickerWrapper: boolean;
   wrapperChain: string[];
 }
 
@@ -39,6 +41,8 @@ function normalizeMimeType(value: unknown): string | undefined {
 export function unwrapMessageWithMeta(raw?: WAMessage['message'] | null): UnwrappedMessageMeta {
   let current = raw ?? undefined;
   let isViewOnceWrapper = false;
+  let audioStickerWrapper: 'audioStickerMessage' | 'audioStickerPackMessage' | undefined;
+  let isLottieStickerWrapper = false;
   const wrapperChain: string[] = [];
 
   for (let depth = 0; depth < MAX_UNWRAP_DEPTH && current && typeof current === 'object'; depth += 1) {
@@ -85,10 +89,43 @@ export function unwrapMessageWithMeta(raw?: WAMessage['message'] | null): Unwrap
       current = current.associatedChildMessage.message ?? undefined;
       continue;
     }
+    if (current.audioStickerMessage) {
+      audioStickerWrapper ??= 'audioStickerMessage';
+      wrapperChain.push('audioStickerMessage');
+      current = current.audioStickerMessage.message ?? undefined;
+      continue;
+    }
+    if (current.audioStickerPackMessage) {
+      audioStickerWrapper ??= 'audioStickerPackMessage';
+      wrapperChain.push('audioStickerPackMessage');
+      current = current.audioStickerPackMessage.message ?? undefined;
+      continue;
+    }
+    if (current.lottieStickerMessage) {
+      isLottieStickerWrapper = true;
+      wrapperChain.push('lottieStickerMessage');
+      current = current.lottieStickerMessage.message ?? undefined;
+      continue;
+    }
+    if (current.spoilerMessage) {
+      wrapperChain.push('spoilerMessage');
+      current = current.spoilerMessage.message ?? undefined;
+      continue;
+    }
+    if (current.conditionalRevealMessage) {
+      // In protococktail, IConditionalRevealMessage is encrypted (encPayload/encIv/revealKeyId)
+      // without a .message field; only unwrap if a nested message object is actually present.
+      const nested = (current.conditionalRevealMessage as { message?: RawMessageContent | null }).message;
+      if (nested && typeof nested === 'object') {
+        wrapperChain.push('conditionalRevealMessage');
+        current = nested;
+        continue;
+      }
+    }
     break;
   }
 
-  return { content: current, isViewOnceWrapper, wrapperChain };
+  return { content: current, isViewOnceWrapper, audioStickerWrapper, isLottieStickerWrapper, wrapperChain };
 }
 
 /**
@@ -156,20 +193,36 @@ function emptyPayload(wrapperChain: string[] = [], malformed = false): Inspected
  */
 export function inspectWhatsAppMessage(
   msg: Partial<WAMessage> | null | undefined,
-  viewOnceHint?: ViewOnceMediaKind
+  viewOnceHint?: ViewOnceMediaKind,
+  audioStickerHint?: boolean
 ): InspectedPayload {
   try {
     if (!msg || typeof msg !== 'object') {
       return emptyPayload([], true);
     }
 
-    const { content, isViewOnceWrapper, wrapperChain } = unwrapMessageWithMeta(msg.message);
+    const {
+      content,
+      isViewOnceWrapper,
+      audioStickerWrapper,
+      isLottieStickerWrapper,
+      wrapperChain,
+    } = unwrapMessageWithMeta(msg.message);
     const isKeyViewOnce = Boolean((msg.key as { isViewOnce?: boolean } | undefined)?.isViewOnce);
     const detectedViewOnce = detectViewOnceMedia(msg.message);
     const viewOnceMedia =
       detectedViewOnce ??
       viewOnceHint ??
       (isKeyViewOnce || isViewOnceWrapper ? 'unknown' : undefined);
+
+    const wrapperAudioStickerReason =
+      audioStickerWrapper === 'audioStickerMessage'
+        ? 'audio_sticker_wrapper'
+        : audioStickerWrapper === 'audioStickerPackMessage'
+          ? 'audio_sticker_pack_wrapper'
+          : audioStickerHint
+            ? 'unavailable_audio_sticker_stanza'
+            : undefined;
 
     const topLevelKeys =
       content && typeof content === 'object'
@@ -238,24 +291,7 @@ export function inspectWhatsAppMessage(
       };
     }
 
-    if (!content) {
-      return base;
-    }
-
-    if (content.ptvMessage) {
-      return {
-        ...base,
-        kind: 'ptv',
-        hasMedia: true,
-        isPtvVideoNote: true,
-        mimeType: normalizeMimeType(content.ptvMessage.mimetype),
-        durationSeconds: toFiniteNonNegativeNumber(content.ptvMessage.seconds),
-        fileLengthBytes: toFiniteNonNegativeNumber(content.ptvMessage.fileLength),
-        hasCaption: Boolean(content.ptvMessage.caption?.trim()),
-      };
-    }
-
-    if (content.stickerMessage) {
+    if (content?.stickerMessage) {
       const sticker = content.stickerMessage;
       const mimeType = normalizeMimeType(sticker.mimetype);
       const hasEmbeddedAudio = Boolean(sticker.audioMessage);
@@ -270,13 +306,15 @@ export function inspectWhatsAppMessage(
         return val !== null && val !== undefined && val !== false && val !== '';
       });
 
-      let audioStickerReason: string | undefined;
-      if (hasEmbeddedAudio) {
-        audioStickerReason = 'sticker_embedded_audio';
-      } else if (hasNonImageMime) {
-        audioStickerReason = 'sticker_non_image_mime';
-      } else if (unknownAudioKeys.length > 0) {
-        audioStickerReason = `sticker_audio_field:${unknownAudioKeys[0]}`;
+      let audioStickerReason = wrapperAudioStickerReason;
+      if (!audioStickerReason) {
+        if (hasEmbeddedAudio) {
+          audioStickerReason = 'sticker_embedded_audio';
+        } else if (hasNonImageMime) {
+          audioStickerReason = 'sticker_non_image_mime';
+        } else if (unknownAudioKeys.length > 0) {
+          audioStickerReason = `sticker_audio_field:${unknownAudioKeys[0]}`;
+        }
       }
 
       return {
@@ -285,13 +323,87 @@ export function inspectWhatsAppMessage(
         hasMedia: true,
         isSticker: true,
         isAnimatedSticker: Boolean(sticker.isAnimated),
-        isLottieSticker: Boolean(sticker.isLottie),
+        isLottieSticker: Boolean(sticker.isLottie) || isLottieStickerWrapper,
         isAvatarSticker: Boolean(sticker.isAvatar),
         isAiSticker: Boolean(sticker.isAiSticker),
         hasAudioStickerIndicator: Boolean(audioStickerReason),
         audioStickerReason,
         mimeType,
         fileLengthBytes: toFiniteNonNegativeNumber(sticker.fileLength),
+      };
+    }
+
+    if (content?.stickerPackMessage) {
+      const pack = content.stickerPackMessage;
+      const stickers = Array.isArray(pack.stickers) ? pack.stickers : [];
+      const hasPackAudio = stickers.some((s) => Boolean(s && typeof s === 'object' && s.audio));
+      const hasPackNonImageMime = stickers.some((s) => {
+        const m = normalizeMimeType(s?.mimetype);
+        return Boolean(m && (m.startsWith('audio/') || m.startsWith('video/')));
+      });
+      const audioStickerReason =
+        wrapperAudioStickerReason ??
+        (hasPackAudio
+          ? 'sticker_pack_embedded_audio'
+          : hasPackNonImageMime
+            ? 'sticker_pack_non_image_mime'
+            : undefined);
+
+      return {
+        ...base,
+        kind: 'sticker',
+        hasMedia: true,
+        isSticker: true,
+        isAnimatedSticker: stickers.some((s) => Boolean(s?.isAnimated)),
+        isLottieSticker: isLottieStickerWrapper || stickers.some((s) => Boolean(s?.isLottie)),
+        hasAudioStickerIndicator: Boolean(audioStickerReason),
+        audioStickerReason,
+        fileLengthBytes: toFiniteNonNegativeNumber(pack.fileLength ?? pack.stickerPackSize),
+        hasCaption: Boolean(pack.caption?.trim()),
+      };
+    }
+
+    if (wrapperAudioStickerReason) {
+      return {
+        ...base,
+        kind: 'sticker',
+        hasMedia: true,
+        isSticker: true,
+        isLottieSticker: isLottieStickerWrapper,
+        hasAudioStickerIndicator: true,
+        audioStickerReason: wrapperAudioStickerReason,
+        isAudioMessage: Boolean(content?.audioMessage),
+        audioPtt: Boolean(content?.audioMessage?.ptt),
+        mimeType: normalizeMimeType(content?.audioMessage?.mimetype),
+        durationSeconds: toFiniteNonNegativeNumber(content?.audioMessage?.seconds),
+        fileLengthBytes: toFiniteNonNegativeNumber(content?.audioMessage?.fileLength),
+      };
+    }
+
+    if (isLottieStickerWrapper && (!content || topLevelKeys.length === 0)) {
+      return {
+        ...base,
+        kind: 'sticker',
+        hasMedia: true,
+        isSticker: true,
+        isLottieSticker: true,
+      };
+    }
+
+    if (!content) {
+      return base;
+    }
+
+    if (content.ptvMessage) {
+      return {
+        ...base,
+        kind: 'ptv',
+        hasMedia: true,
+        isPtvVideoNote: true,
+        mimeType: normalizeMimeType(content.ptvMessage.mimetype),
+        durationSeconds: toFiniteNonNegativeNumber(content.ptvMessage.seconds),
+        fileLengthBytes: toFiniteNonNegativeNumber(content.ptvMessage.fileLength),
+        hasCaption: Boolean(content.ptvMessage.caption?.trim()),
       };
     }
 
