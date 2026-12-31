@@ -10,6 +10,7 @@ import type { GroupConfig } from '../config/groups.js';
 import type { GuardRepository } from '../db/repository.js';
 import type { OwnerAlertNotifier } from '../notifications/telegram.js';
 import type { ControlService } from './control.js';
+import type { KickPollService } from './kick-poll-service.js';
 import {
   evaluatePolicy,
   matchModerationRule,
@@ -29,6 +30,7 @@ export interface GuardOrchestratorDeps {
   rateLimiter: SlidingWindowRateLimiter;
   groupConfigs: readonly GroupConfig[];
   alertNotifier: OwnerAlertNotifier;
+  kickPoll?: KickPollService;
   alertCooldownMs?: number;
   rateLimitAlertCooldownMs?: number;
 }
@@ -84,6 +86,13 @@ export class GuardOrchestrator {
     this.deps.channel.setHandlers({
       onGroupMessage: (msg) => this.handleGroupMessage(msg),
       onSelfCommand: (event) => this.handleSelfCommand(event),
+      ...(this.deps.kickPoll
+        ? {
+            onPollVote: (event) => this.deps.kickPoll!.handlePollVote(event),
+            getPollMessageSecret: (pollMessageId) =>
+              this.deps.repo.getKickPollSecret(pollMessageId),
+          }
+        : {}),
     });
   }
 
@@ -166,6 +175,9 @@ export class GuardOrchestrator {
 
       switch (decision.action) {
         case 'ignore': {
+          if (this.deps.kickPoll && decision.reason === 'no_rule_matched') {
+            await this.deps.kickPoll.handlePotentialReport(msg, now);
+          }
           return;
         }
 
@@ -193,6 +205,9 @@ export class GuardOrchestrator {
             payloadSummary,
             createdAt: now,
           });
+          if (this.deps.kickPoll) {
+            await this.deps.kickPoll.handlePotentialReport(msg, now);
+          }
           return;
         }
 

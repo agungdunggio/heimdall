@@ -13,6 +13,32 @@ export type InspectedMediaKind =
   | 'unknown';
 
 /**
+ * Privacy-safe structural context extracted from a reply's `contextInfo`.
+ * Never includes reply text, quoted captions, media keys, URLs, or buffers (I6).
+ */
+export interface QuotedMediaContext {
+  stanzaId: string;
+  participant?: string;
+  kind: 'video' | 'audio' | 'other';
+  isGifPlayback: boolean;
+  isViewOnce: boolean;
+}
+
+/**
+ * Resolved target metadata for a quoted message enriched by the channel adapter.
+ */
+export interface QuotedTargetInfo {
+  messageId: string;
+  targetJid: string;
+  targetAliases: string[];
+  deleteKey: GroupMessageKey;
+  timestamp?: number;
+  kind: 'video' | 'audio' | 'other';
+  isGifPlayback: boolean;
+  isViewOnce: boolean;
+}
+
+/**
  * Privacy-safe structural metadata extracted from a WhatsApp message.
  * Never includes private message text, captions, media keys, URLs, or buffers (I4, I6).
  */
@@ -40,6 +66,8 @@ export interface InspectedPayload {
   hasCaption: boolean;
   isProtocolRevoke: boolean;
   protocolRevokeTargetId?: string;
+  mentionedJids?: string[];
+  quotedContext?: QuotedMediaContext;
   malformed?: boolean;
 }
 
@@ -72,8 +100,22 @@ export interface IncomingGroupMessage {
   fromMe: boolean;
   deleteKey: GroupMessageKey;
   payload: InspectedPayload;
+  quotedTarget?: QuotedTargetInfo;
   timestamp: number;
 }
+
+export interface IncomingPollVoteEvent {
+  channel: string;
+  groupJid: string;
+  pollMessageId: string;
+  voterJid: string;
+  voterAliases: string[];
+  fromMe: boolean;
+  selectedOptionHashes: string[];
+  senderTimestampMs: number;
+}
+
+export type RemoveParticipantResult = 'removed' | 'already_left';
 
 export interface SelfCommandEvent {
   channel: string;
@@ -86,6 +128,8 @@ export interface SelfCommandEvent {
 export interface GroupChannelHandlers {
   onGroupMessage?: (msg: IncomingGroupMessage) => void | Promise<void>;
   onSelfCommand?: (event: SelfCommandEvent) => void | Promise<void>;
+  onPollVote?: (event: IncomingPollVoteEvent) => void | Promise<void>;
+  getPollMessageSecret?: (pollMessageId: string) => Promise<Uint8Array | undefined>;
 }
 
 export interface GroupChannelAdapter {
@@ -94,7 +138,27 @@ export interface GroupChannelAdapter {
   stop(): Promise<void>;
   getOwnJids(): ReadonlySet<string>;
   getGroupAdmins(groupJid: string): Promise<GroupAdminSnapshot>;
+  invalidateGroupAdminCache(groupJid?: string): void;
   deleteMessage(groupJid: string, key: GroupMessageKey): Promise<void>;
+  sendGroupMessage(
+    groupJid: string,
+    text: string,
+    options?: { quotedKey?: GroupMessageKey }
+  ): Promise<string | undefined>;
+  sendGroupPoll(
+    groupJid: string,
+    input: {
+      name: string;
+      values: string[];
+      selectableCount: number;
+      messageSecret: Uint8Array;
+    }
+  ): Promise<string | undefined>;
+  removeGroupParticipant(
+    groupJid: string,
+    targetJid: string,
+    targetAliases?: readonly string[]
+  ): Promise<RemoveParticipantResult>;
   isBotRevokedMessage(messageId: string): boolean;
   sendOwnerAlert(text: string): Promise<void>;
   setHandlers(handlers: GroupChannelHandlers): void;

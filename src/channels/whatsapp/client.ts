@@ -10,6 +10,7 @@ import {
   type BinaryNode,
   type GroupMetadata,
   type WAMessage,
+  type WAMessageUpdate,
   type WASocket,
 } from '@whiskeysockets/baileys';
 import type { Logger } from 'pino';
@@ -19,6 +20,8 @@ import type {
   GroupChannelAdapter,
   GroupChannelHandlers,
   GroupMessageKey,
+  QuotedTargetInfo,
+  RemoveParticipantResult,
   ViewOnceMediaKind,
 } from '../types.js';
 import {
@@ -53,6 +56,37 @@ interface CachedAdminSnapshot {
   fetchedAt: number;
 }
 
+interface CachedRecentMedia {
+  messageId: string;
+  senderJid: string;
+  senderAliases: string[];
+  deleteKey: GroupMessageKey;
+  timestamp: number;
+  kind: 'video' | 'audio';
+  isGifPlayback: boolean;
+  isViewOnce: boolean;
+}
+
+function toTimestampMs(value: unknown): number {
+  if (typeof value === 'number') {
+    return Number.isFinite(value) && value >= 0 ? value : 0;
+  }
+  if (typeof value === 'bigint') {
+    const num = Number(value);
+    return Number.isFinite(num) && num >= 0 ? num : 0;
+  }
+  if (
+    value &&
+    typeof value === 'object' &&
+    typeof (value as { toNumber?: () => number }).toNumber === 'function'
+  ) {
+    const num = (value as { toNumber: () => number }).toNumber();
+    return Number.isFinite(num) && num >= 0 ? num : 0;
+  }
+  const coerced = Number(value ?? 0);
+  return Number.isFinite(coerced) && coerced >= 0 ? coerced : 0;
+}
+
 export interface WhatsAppGroupAdapterOptions {
   authDir: string;
   whitelistedGroupJids: string[];
@@ -76,6 +110,7 @@ export class WhatsAppGroupAdapter implements GroupChannelAdapter {
   private readonly botSentIds: BoundedFifoSet<string>;
   private readonly botRevokedIds: BoundedFifoSet<string>;
   private readonly handledMessageIds: BoundedFifoSet<string>;
+  private readonly recentMediaMessages: BoundedFifoMap<string, CachedRecentMedia>;
   private readonly lidToPn = new Map<string, string>();
   private readonly groupAdminCache: BoundedFifoMap<string, CachedAdminSnapshot>;
   private readonly adminCacheTtlMs: number;
@@ -93,6 +128,7 @@ export class WhatsAppGroupAdapter implements GroupChannelAdapter {
     this.botSentIds = new BoundedFifoSet(dedupSize);
     this.botRevokedIds = new BoundedFifoSet(dedupSize);
     this.handledMessageIds = new BoundedFifoSet(dedupSize);
+    this.recentMediaMessages = new BoundedFifoMap(dedupSize);
     this.groupAdminCache = new BoundedFifoMap(adminCacheSize);
   }
 
@@ -255,6 +291,187 @@ export class WhatsAppGroupAdapter implements GroupChannelAdapter {
     }
   }
 
+  async sendGroupMessage(
+    groupJid: string,
+    text: string,
+    options?: { quotedKey?: GroupMessageKey }
+  ): Promise<string | undefined> {
+    const cleanGroupJid = stripDeviceSuffix(groupJid);
+    if (!this.sock) {
+      throw new Error('WhatsApp socket is not connected');
+    }
+    if (!isGroupJid(cleanGroupJid) || !this.whitelistedGroupJidSet.has(cleanGroupJid)) {
+      throw new Error('Refusing to send message outside whitelisted @g.us group (I1)');
+    }
+
+    const q = options?.quotedKey;
+    const cleanQParticipant = q?.participant ? stripDeviceSuffix(q.participant) : undefined;
+    const quoted: WAMessage | undefined = q
+      ? {
+          key: {
+            remoteJid: cleanGroupJid,
+            id: q.id,
+            fromMe: q.fromMe,
+            ...(cleanQParticipant ? { participant: cleanQParticipant } : {}),
+          },
+          message: { conversation: '' },
+        }
+      : undefined;
+
+    const sent = await this.sock.sendMessage(
+      cleanGroupJid,
+      { text },
+      quoted ? { quoted } : undefined
+    );
+    const sentId = sent?.key?.id ?? undefined;
+    if (sentId) {
+      this.botSentIds.add(sentId);
+    }
+    return sentId;
+  }
+
+  async sendGroupPoll(
+    groupJid: string,
+    input: {
+      name: string;
+      values: string[];
+      selectableCount: number;
+      messageSecret: Uint8Array;
+    }
+  ): Promise<string | undefined> {
+    const cleanGroupJid = stripDeviceSuffix(groupJid);
+    if (!this.sock) {
+      throw new Error('WhatsApp socket is not connected');
+    }
+    if (!isGroupJid(cleanGroupJid) || !this.whitelistedGroupJidSet.has(cleanGroupJid)) {
+      throw new Error('Refusing to send poll outside whitelisted @g.us group (I1)');
+    }
+
+    const sent = await this.sock.sendMessage(cleanGroupJid, {
+      poll: {
+        name: input.name,
+        values: input.values,
+        selectableCount: input.selectableCount,
+        messageSecret: input.messageSecret,
+      },
+    });
+    const sentId = sent?.key?.id ?? undefined;
+    if (sentId) {
+      this.botSentIds.add(sentId);
+    }
+    return sentId;
+  }
+
+  async removeGroupParticipant(
+    groupJid: string,
+    targetJid: string,
+    targetAliases?: readonly string[]
+  ): Promise<RemoveParticipantResult> {
+    const cleanGroupJid = stripDeviceSuffix(groupJid);
+    if (!this.sock) {
+      throw new Error('WhatsApp socket is not connected');
+    }
+    if (!isGroupJid(cleanGroupJid) || !this.whitelistedGroupJidSet.has(cleanGroupJid)) {
+      throw new Error('Refusing to remove participant outside whitelisted @g.us group (I1)');
+    }
+
+    const candidateSet = new Set<string>();
+    const addCandidate = async (raw?: string | null) => {
+      if (!raw) return;
+      const clean = stripDeviceSuffix(raw);
+      if (!clean || clean === 'unknown' || !clean.includes('@')) return;
+      candidateSet.add(clean);
+      if (isLidJid(clean)) {
+        const resolved = await this.resolveJid(this.sock!, clean);
+        if (resolved && resolved !== 'unknown' && resolved.includes('@')) {
+          candidateSet.add(stripDeviceSuffix(resolved));
+        }
+      }
+    };
+
+    await addCandidate(targetJid);
+    for (const alias of targetAliases ?? []) {
+      await addCandidate(alias);
+    }
+
+    if (candidateSet.size === 0) {
+      throw new Error('Refusing to remove unknown/empty target JID (I2)');
+    }
+
+    for (const own of this.ownJids) {
+      if (candidateSet.has(stripDeviceSuffix(own))) {
+        throw new Error('Refusing to remove bot self from group (I2)');
+      }
+    }
+
+    const metadata: GroupMetadata = await this.sock.groupMetadata(cleanGroupJid);
+    const immuneJids = new Set<string>();
+
+    const addImmune = async (raw?: string | null) => {
+      if (!raw) return;
+      const clean = stripDeviceSuffix(raw);
+      if (!clean) return;
+      immuneJids.add(clean);
+      if (isLidJid(clean)) {
+        const resolved = await this.resolveJid(this.sock!, clean);
+        immuneJids.add(stripDeviceSuffix(resolved));
+      }
+    };
+
+    await addImmune(metadata.owner);
+    await addImmune(metadata.ownerPn);
+
+    let matchedParticipantId: string | undefined;
+    for (const participant of metadata.participants ?? []) {
+      const isAdmin =
+        participant.admin === 'admin' ||
+        participant.admin === 'superadmin' ||
+        participant.isAdmin === true ||
+        participant.isSuperAdmin === true;
+
+      const participantJids = new Set<string>();
+      for (const raw of [participant.id, participant.lid, participant.phoneNumber]) {
+        if (!raw) continue;
+        const clean = stripDeviceSuffix(raw);
+        if (!clean) continue;
+        participantJids.add(clean);
+        if (isLidJid(clean)) {
+          const resolved = await this.resolveJid(this.sock!, clean);
+          participantJids.add(stripDeviceSuffix(resolved));
+        }
+      }
+
+      if (isAdmin) {
+        for (const pj of participantJids) {
+          immuneJids.add(pj);
+        }
+      }
+
+      if (!matchedParticipantId) {
+        for (const pj of participantJids) {
+          if (candidateSet.has(pj)) {
+            matchedParticipantId = participant.id;
+            break;
+          }
+        }
+      }
+    }
+
+    for (const candidate of candidateSet) {
+      if (immuneJids.has(candidate)) {
+        throw new Error('Refusing to remove group owner or admin (I2)');
+      }
+    }
+
+    if (!matchedParticipantId) {
+      return 'already_left';
+    }
+
+    await this.sock.groupParticipantsUpdate(cleanGroupJid, [matchedParticipantId], 'remove');
+    this.invalidateGroupAdminCache(cleanGroupJid);
+    return 'removed';
+  }
+
   async sendOwnerAlert(text: string): Promise<void> {
     if (!this.sock) {
       this.options.logger.warn('WhatsApp socket unavailable; cannot send Note-to-Self alert');
@@ -304,6 +521,19 @@ export class WhatsAppGroupAdapter implements GroupChannelAdapter {
       logger: createBaileysLogger(this.options.logger) as never,
       markOnlineOnConnect: false,
       syncFullHistory: false,
+      getMessage: async (key) => {
+        const id = key?.id;
+        if (!id || !this.handlers.getPollMessageSecret) return undefined;
+        if (key.remoteJid) {
+          const cleanRemote = stripDeviceSuffix(key.remoteJid);
+          if (!isGroupJid(cleanRemote) || !this.whitelistedGroupJidSet.has(cleanRemote)) {
+            return undefined;
+          }
+        }
+        const secret = await this.handlers.getPollMessageSecret(id);
+        if (!secret || secret.length === 0) return undefined;
+        return { messageContextInfo: { messageSecret: secret } };
+      },
     });
 
     this.sock = sock;
@@ -350,6 +580,13 @@ export class WhatsAppGroupAdapter implements GroupChannelAdapter {
       for (const msg of messages) {
         await this.handleUpsertMessage(msg);
       }
+    });
+
+    sock.ev.on('messages.update', (updates) => {
+      void this.handleMessagesUpdate(updates).catch((err) => {
+        const errName = err instanceof Error ? err.name : 'Error';
+        this.options.logger.debug({ errName }, 'Error processing WhatsApp messages.update');
+      });
     });
 
     sock.ev.on('group-participants.update', ({ id }) => {
@@ -468,6 +705,69 @@ export class WhatsAppGroupAdapter implements GroupChannelAdapter {
     await this.handleUpsertMessage(fullMessage, undefined, true);
   }
 
+  /**
+   * Handles Baileys `messages.update` events for decrypted `pollUpdates` in whitelisted groups (I1).
+   */
+  async handleMessagesUpdate(updates: readonly WAMessageUpdate[]): Promise<void> {
+    if (!this.sock || !this.handlers.onPollVote) return;
+
+    for (const update of updates) {
+      const rawRemoteJid = update.key?.remoteJid;
+      const pollMessageId = update.key?.id;
+      if (!rawRemoteJid || !pollMessageId || isIgnoredBroadcastOrChannel(rawRemoteJid)) {
+        continue;
+      }
+
+      const cleanGroupJid = stripDeviceSuffix(rawRemoteJid);
+      if (!isGroupJid(cleanGroupJid) || !this.whitelistedGroupJidSet.has(cleanGroupJid)) {
+        continue;
+      }
+
+      const pollUpdates = update.update?.pollUpdates;
+      if (!Array.isArray(pollUpdates) || pollUpdates.length === 0) {
+        continue;
+      }
+
+      for (const pollUpdate of pollUpdates) {
+        const voteKey = pollUpdate?.pollUpdateMessageKey as
+          | { fromMe?: boolean | null; participant?: string | null; participantAlt?: string | null }
+          | null
+          | undefined;
+        const fromMe = Boolean(voteKey?.fromMe);
+        const rawVoter = voteKey?.participant || undefined;
+        const rawVoterAlt = voteKey?.participantAlt ?? undefined;
+        const voterJid = fromMe
+          ? this.getPrimaryOwnerJid() ?? (rawVoter ? stripDeviceSuffix(rawVoter) : 'self')
+          : rawVoter
+            ? await this.resolveJid(this.sock, rawVoter, rawVoterAlt)
+            : 'unknown';
+
+        const aliasSet = new Set<string>();
+        if (rawVoter) aliasSet.add(stripDeviceSuffix(rawVoter));
+        if (rawVoterAlt) aliasSet.add(stripDeviceSuffix(rawVoterAlt));
+        const voterAliases = [...aliasSet];
+
+        const rawSelected = pollUpdate?.vote?.selectedOptions ?? [];
+        const selectedOptionHashes = rawSelected
+          .filter((opt): opt is Uint8Array => opt instanceof Uint8Array && opt.length > 0)
+          .map((opt) => Buffer.from(opt).toString('base64'));
+
+        const senderTimestampMs = toTimestampMs(pollUpdate?.senderTimestampMs);
+
+        await this.handlers.onPollVote({
+          channel: this.name,
+          groupJid: cleanGroupJid,
+          pollMessageId,
+          voterJid,
+          voterAliases,
+          fromMe,
+          selectedOptionHashes,
+          senderTimestampMs,
+        });
+      }
+    }
+  }
+
   async handleUpsertMessage(
     msg: WAMessage,
     viewOnceHint?: ViewOnceMediaKind,
@@ -560,6 +860,66 @@ export class WhatsAppGroupAdapter implements GroupChannelAdapter {
       ...(cleanParticipant ? { participant: cleanParticipant } : {}),
     };
 
+    if (
+      !payload.isViewOnce &&
+      !payload.isGifPlayback &&
+      (payload.kind === 'video' || payload.kind === 'audio')
+    ) {
+      this.recentMediaMessages.set(`${cleanRemoteJid}:${messageId}`, {
+        messageId,
+        senderJid,
+        senderAliases: [...senderAliases],
+        deleteKey: { ...deleteKey },
+        timestamp,
+        kind: payload.kind,
+        isGifPlayback: payload.isGifPlayback,
+        isViewOnce: payload.isViewOnce,
+      });
+    }
+
+    let quotedTarget: QuotedTargetInfo | undefined;
+    if (payload.quotedContext) {
+      const qCtx = payload.quotedContext;
+      const cached = this.recentMediaMessages.get(`${cleanRemoteJid}:${qCtx.stanzaId}`);
+      if (cached) {
+        quotedTarget = {
+          messageId: cached.messageId,
+          targetJid: cached.senderJid,
+          targetAliases: [...cached.senderAliases],
+          deleteKey: { ...cached.deleteKey },
+          timestamp: cached.timestamp,
+          kind: cached.kind,
+          isGifPlayback: cached.isGifPlayback,
+          isViewOnce: cached.isViewOnce,
+        };
+      } else {
+        const cleanQParticipant = qCtx.participant ? stripDeviceSuffix(qCtx.participant) : undefined;
+        const targetJid = cleanQParticipant
+          ? await this.resolveJid(this.sock, cleanQParticipant)
+          : 'unknown';
+        const targetAliasSet = new Set<string>();
+        if (cleanQParticipant) targetAliasSet.add(cleanQParticipant);
+        if (targetJid && targetJid !== 'unknown') targetAliasSet.add(stripDeviceSuffix(targetJid));
+        const targetAliases = [...targetAliasSet];
+        const isTargetSelf = targetAliases.some((a) => this.ownJids.has(a));
+        quotedTarget = {
+          messageId: qCtx.stanzaId,
+          targetJid,
+          targetAliases,
+          deleteKey: {
+            remoteJid: cleanRemoteJid,
+            id: qCtx.stanzaId,
+            fromMe: isTargetSelf,
+            ...(cleanQParticipant ? { participant: cleanQParticipant } : {}),
+          },
+          timestamp: undefined,
+          kind: qCtx.kind,
+          isGifPlayback: qCtx.isGifPlayback,
+          isViewOnce: qCtx.isViewOnce,
+        };
+      }
+    }
+
     await this.handlers.onGroupMessage?.({
       channel: this.name,
       groupJid: cleanRemoteJid,
@@ -569,6 +929,7 @@ export class WhatsAppGroupAdapter implements GroupChannelAdapter {
       fromMe: isFromMe,
       deleteKey,
       payload,
+      ...(quotedTarget ? { quotedTarget } : {}),
       timestamp,
     });
   }

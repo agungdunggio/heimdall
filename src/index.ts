@@ -5,6 +5,7 @@ import { loadEnv } from './config/env.js';
 import { loadGroupsConfig } from './config/groups.js';
 import { createLogger } from './config/logger.js';
 import { ControlService } from './core/control.js';
+import { KickPollService } from './core/kick-poll-service.js';
 import { GuardOrchestrator } from './core/orchestrator.js';
 import { SlidingWindowRateLimiter } from './core/policy.js';
 import { createDatabase } from './db/index.js';
@@ -65,6 +66,14 @@ export async function startHeimdall(): Promise<void> {
 
   const control = new ControlService(repo, env.AUDIT_MODE, groupConfigs);
   const rateLimiter = new SlidingWindowRateLimiter(env.REVOKE_RATE_LIMIT_PER_MIN);
+  const kickPoll = new KickPollService({
+    logger,
+    repo,
+    channel,
+    control,
+    groupConfigs,
+    alertNotifier,
+  });
 
   const orchestrator = new GuardOrchestrator({
     logger,
@@ -74,10 +83,12 @@ export async function startHeimdall(): Promise<void> {
     rateLimiter,
     groupConfigs,
     alertNotifier,
+    kickPoll,
   });
 
   orchestrator.register();
   await channel.start();
+  await kickPoll.recoverActivePolls();
 
   logger.info(
     {
@@ -94,6 +105,7 @@ export async function startHeimdall(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     logger.info({ signal }, 'Shutting down Heimdall...');
+    kickPoll.stop();
     await channel.stop();
     dbHandle.close();
     process.exit(0);

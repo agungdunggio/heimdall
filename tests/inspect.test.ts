@@ -344,4 +344,108 @@ describe('inspectWhatsAppMessage (I4, I6)', () => {
     expect(audioPack.hasAudioStickerIndicator).toBe(true);
     expect(audioPack.audioStickerReason).toBe('sticker_pack_embedded_audio');
   });
+
+  it('extracts normalized mentionedJids (deduped, max 20) and structural quotedContext without text/captions (I6)', () => {
+    const manyMentions = Array.from({ length: 25 }, (_, i) => `6280000000${String(i).padStart(3, '0')}:2@s.whatsapp.net`);
+    manyMentions.push('6280000000000:5@s.whatsapp.net'); // duplicate after stripDeviceSuffix
+
+    const replyToVideo = inspectWhatsAppMessage(
+      makeMsg({
+        extendedTextMessage: {
+          text: 'secret reply text @bot',
+          contextInfo: {
+            stanzaId: 'vid-1',
+            participant: '6280000000055:4@s.whatsapp.net',
+            mentionedJid: manyMentions,
+            quotedMessage: {
+              videoMessage: {
+                caption: 'secret quoted caption',
+                gifPlayback: false,
+                seconds: 12,
+              },
+            },
+          },
+        },
+      })
+    );
+
+    expect(replyToVideo.mentionedJids).toHaveLength(20);
+    expect(replyToVideo.mentionedJids?.[0]).toBe('6280000000000@s.whatsapp.net');
+    expect(replyToVideo.quotedContext).toEqual({
+      stanzaId: 'vid-1',
+      participant: '6280000000055@s.whatsapp.net',
+      kind: 'video',
+      isGifPlayback: false,
+      isViewOnce: false,
+    });
+    expect(JSON.stringify(replyToVideo)).not.toContain('secret reply text');
+    expect(JSON.stringify(replyToVideo)).not.toContain('secret quoted caption');
+
+    const replyToGif = inspectWhatsAppMessage(
+      makeMsg({
+        imageMessage: {
+          caption: 'private image caption',
+          contextInfo: {
+            stanzaId: 'gif-1',
+            participant: '123456:9@lid',
+            mentionedJid: ['6280000000000:1@s.whatsapp.net'],
+            quotedMessage: {
+              videoMessage: { gifPlayback: true },
+            },
+          },
+        },
+      })
+    );
+    expect(replyToGif.mentionedJids).toEqual(['6280000000000@s.whatsapp.net']);
+    expect(replyToGif.quotedContext).toEqual({
+      stanzaId: 'gif-1',
+      participant: '123456@lid',
+      kind: 'video',
+      isGifPlayback: true,
+      isViewOnce: false,
+    });
+    expect(JSON.stringify(replyToGif)).not.toContain('private image caption');
+
+    const replyToVoAudio = inspectWhatsAppMessage(
+      makeMsg({
+        videoMessage: {
+          caption: 'secret video caption',
+          contextInfo: {
+            stanzaId: 'vo-aud-1',
+            quotedMessage: {
+              viewOnceMessageV2: {
+                message: { audioMessage: { ptt: true } },
+              },
+            },
+          },
+        },
+      })
+    );
+    expect(replyToVoAudio.quotedContext).toEqual({
+      stanzaId: 'vo-aud-1',
+      kind: 'audio',
+      isGifPlayback: false,
+      isViewOnce: true,
+    });
+    expect(JSON.stringify(replyToVoAudio)).not.toContain('secret video caption');
+
+    const replyToText = inspectWhatsAppMessage(
+      makeMsg({
+        extendedTextMessage: {
+          text: 'reply to text',
+          contextInfo: {
+            stanzaId: 'txt-1',
+            quotedMessage: { conversation: 'sensitive quoted text' },
+          },
+        },
+      })
+    );
+    expect(replyToText.quotedContext).toEqual({
+      stanzaId: 'txt-1',
+      kind: 'other',
+      isGifPlayback: false,
+      isViewOnce: false,
+    });
+    expect(JSON.stringify(replyToText)).not.toContain('sensitive quoted text');
+  });
 });

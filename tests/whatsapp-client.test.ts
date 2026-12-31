@@ -2,6 +2,32 @@ import { Writable } from 'node:stream';
 import type { BinaryNode, WAMessage, WASocket } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import { describe, expect, it, vi } from 'vitest';
+
+const baileysMocks = vi.hoisted(() => ({
+  makeWASocket: vi.fn(),
+  useMultiFileAuthState: vi.fn(),
+  fetchLatestBaileysVersion: vi.fn(),
+}));
+
+vi.mock('@whiskeysockets/baileys', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@whiskeysockets/baileys')>();
+  return {
+    ...actual,
+    makeWASocket: (...args: unknown[]) =>
+      baileysMocks.makeWASocket.getMockImplementation()
+        ? baileysMocks.makeWASocket(...args)
+        : actual.makeWASocket(...(args as Parameters<typeof actual.makeWASocket>)),
+    useMultiFileAuthState: (...args: unknown[]) =>
+      baileysMocks.useMultiFileAuthState.getMockImplementation()
+        ? baileysMocks.useMultiFileAuthState(...args)
+        : actual.useMultiFileAuthState(...(args as Parameters<typeof actual.useMultiFileAuthState>)),
+    fetchLatestBaileysVersion: (...args: unknown[]) =>
+      baileysMocks.fetchLatestBaileysVersion.getMockImplementation()
+        ? baileysMocks.fetchLatestBaileysVersion(...args)
+        : actual.fetchLatestBaileysVersion(...(args as Parameters<typeof actual.fetchLatestBaileysVersion>)),
+  };
+});
+
 import { createBaileysLogger, WhatsAppGroupAdapter } from '../src/channels/whatsapp/client.js';
 import { BoundedFifoMap, BoundedFifoSet } from '../src/channels/whatsapp/jid.js';
 
@@ -14,6 +40,7 @@ function createMockSocket() {
     user: { id: '6280000000000:1@s.whatsapp.net', lid: '111111:1@lid' },
     authState: { creds: { me: { id: '6280000000000:1@s.whatsapp.net' } } },
     sendMessage: vi.fn().mockResolvedValue({ key: { id: 'bot-sent-1' } }),
+    groupParticipantsUpdate: vi.fn().mockResolvedValue([]),
     groupMetadata: vi.fn().mockResolvedValue({
       id: WHITELISTED_GROUP,
       owner: '6280000000001@s.whatsapp.net',
@@ -30,6 +57,7 @@ function createMockSocket() {
   } as unknown as WASocket & {
     sendMessage: ReturnType<typeof vi.fn>;
     groupMetadata: ReturnType<typeof vi.fn>;
+    groupParticipantsUpdate: ReturnType<typeof vi.fn>;
   };
 }
 
@@ -458,5 +486,359 @@ describe('WhatsAppGroupAdapter (I1, I2, I3, I4)', () => {
     expect(parsed.module).toBe('baileys');
     expect(parsed.level).toBe(40);
     expect(parsed.msg).toBe('should be emitted');
+  });
+
+  it('caches ordinary video/audio messages in bounded FIFO and enriches quotedTarget', async () => {
+    const adapter = new WhatsAppGroupAdapter({
+      authDir: './data/test-auth',
+      whitelistedGroupJids: [WHITELISTED_GROUP],
+      logger: pino({ level: 'silent' }),
+      dedupCacheSize: 2,
+    });
+    const sock = createMockSocket();
+    adapter.attachSocketForTest(sock, [OWN_PN]);
+
+    const onGroupMessage = vi.fn();
+    adapter.setHandlers({ onGroupMessage });
+
+    // Ordinary video cached with timestamp.
+    await adapter.handleUpsertMessage({
+      key: {
+        remoteJid: WHITELISTED_GROUP,
+        id: 'vid-1',
+        fromMe: false,
+        participant: '444444:2@lid',
+        participantAlt: '6280000000055@s.whatsapp.net',
+      },
+      messageTimestamp: 1700000100,
+      message: { videoMessage: { seconds: 10, gifPlayback: false } },
+    });
+
+    // Reply quoting cached vid-1 receives full target info and timestamp.
+    await adapter.handleUpsertMessage({
+      key: {
+        remoteJid: WHITELISTED_GROUP,
+        id: 'rep-1',
+        fromMe: false,
+        participant: '6280000000066@s.whatsapp.net',
+      },
+      messageTimestamp: 1700000110,
+      message: {
+        extendedTextMessage: {
+          text: '@bot report',
+          contextInfo: {
+            stanzaId: 'vid-1',
+            participant: '444444:2@lid',
+            mentionedJid: [OWN_PN],
+            quotedMessage: { videoMessage: { seconds: 10 } },
+          },
+        },
+      },
+    });
+
+    const cachedReply = onGroupMessage.mock.calls[1]?.[0];
+    expect(cachedReply?.quotedTarget).toEqual({
+      messageId: 'vid-1',
+      targetJid: '6280000000055@s.whatsapp.net',
+      targetAliases: ['444444@lid', '6280000000055@s.whatsapp.net'],
+      deleteKey: {
+        remoteJid: WHITELISTED_GROUP,
+        id: 'vid-1',
+        fromMe: false,
+        participant: '444444@lid',
+      },
+      timestamp: 1700000100 * 1000,
+      kind: 'video',
+      isGifPlayback: false,
+      isViewOnce: false,
+    });
+
+    // Uncached reply falls back with timestamp: undefined.
+    await adapter.handleUpsertMessage({
+      key: {
+        remoteJid: WHITELISTED_GROUP,
+        id: 'rep-uncached',
+        fromMe: false,
+        participant: '6280000000066@s.whatsapp.net',
+      },
+      message: {
+        extendedTextMessage: {
+          text: '@bot old',
+          contextInfo: {
+            stanzaId: 'old-vid-999',
+            participant: '6280000000077:3@s.whatsapp.net',
+            mentionedJid: [OWN_PN],
+            quotedMessage: { videoMessage: { seconds: 8 } },
+          },
+        },
+      },
+    });
+
+    const uncachedReply = onGroupMessage.mock.calls[2]?.[0];
+    expect(uncachedReply?.quotedTarget?.messageId).toBe('old-vid-999');
+    expect(uncachedReply?.quotedTarget?.timestamp).toBeUndefined();
+    expect(uncachedReply?.quotedTarget?.targetJid).toBe('6280000000077@s.whatsapp.net');
+  });
+
+  it('routes decrypted pollUpdates in whitelisted groups only and base64-encodes selectedOptions', async () => {
+    const adapter = new WhatsAppGroupAdapter({
+      authDir: './data/test-auth',
+      whitelistedGroupJids: [WHITELISTED_GROUP],
+      logger: pino({ level: 'silent' }),
+    });
+    const sock = createMockSocket();
+    adapter.attachSocketForTest(sock, [OWN_PN]);
+
+    const onPollVote = vi.fn();
+    adapter.setHandlers({ onPollVote });
+
+    const optionBytes = new Uint8Array([1, 2, 3, 4]);
+    await adapter.handleMessagesUpdate([
+      {
+        key: { remoteJid: OTHER_GROUP, id: 'poll-other', fromMe: true },
+        update: {
+          pollUpdates: [
+            {
+              pollUpdateMessageKey: {
+                remoteJid: OTHER_GROUP,
+                id: 'v-other',
+                fromMe: false,
+                participant: '6280000000055@s.whatsapp.net',
+              },
+              vote: { selectedOptions: [optionBytes] },
+              senderTimestampMs: 12345,
+            },
+          ],
+        },
+      },
+      {
+        key: { remoteJid: WHITELISTED_GROUP, id: 'poll-1', fromMe: true },
+        update: {
+          pollUpdates: [
+            {
+              pollUpdateMessageKey: {
+                remoteJid: WHITELISTED_GROUP,
+                id: 'v-1',
+                fromMe: false,
+                participant: '555555:1@lid',
+                participantAlt: '6280000000088@s.whatsapp.net',
+              },
+              vote: { selectedOptions: [optionBytes] },
+              senderTimestampMs: 1700000500000,
+            },
+            {
+              pollUpdateMessageKey: {
+                remoteJid: WHITELISTED_GROUP,
+                id: 'v-self',
+                fromMe: true,
+              },
+              vote: { selectedOptions: [] },
+              senderTimestampMs: 1700000501000,
+            },
+          ],
+        },
+      },
+    ]);
+
+    expect(onPollVote).toHaveBeenCalledTimes(2);
+    expect(onPollVote.mock.calls[0]?.[0]).toEqual({
+      channel: 'whatsapp',
+      groupJid: WHITELISTED_GROUP,
+      pollMessageId: 'poll-1',
+      voterJid: '6280000000088@s.whatsapp.net',
+      voterAliases: ['555555@lid', '6280000000088@s.whatsapp.net'],
+      fromMe: false,
+      selectedOptionHashes: [Buffer.from(optionBytes).toString('base64')],
+      senderTimestampMs: 1700000500000,
+    });
+    expect(onPollVote.mock.calls[1]?.[0]).toMatchObject({
+      pollMessageId: 'poll-1',
+      voterJid: OWN_PN,
+      fromMe: true,
+      selectedOptionHashes: [],
+    });
+  });
+
+  it('enforces I1 whitelist and botSentIds tracking on sendGroupMessage and sendGroupPoll', async () => {
+    const adapter = new WhatsAppGroupAdapter({
+      authDir: './data/test-auth',
+      whitelistedGroupJids: [WHITELISTED_GROUP],
+      logger: pino({ level: 'silent' }),
+    });
+    const sock = createMockSocket();
+    adapter.attachSocketForTest(sock, [OWN_PN]);
+
+    const onGroupMessage = vi.fn();
+    adapter.setHandlers({ onGroupMessage });
+
+    await expect(adapter.sendGroupMessage(OTHER_GROUP, 'nope')).rejects.toThrow(/whitelisted/);
+    await expect(
+      adapter.sendGroupPoll(OTHER_GROUP, {
+        name: 'nope',
+        values: ['A', 'B'],
+        selectableCount: 1,
+        messageSecret: new Uint8Array(32),
+      })
+    ).rejects.toThrow(/whitelisted/);
+
+    sock.sendMessage
+      .mockResolvedValueOnce({ key: { id: 'sent-msg-1' } })
+      .mockResolvedValueOnce({ key: { id: 'sent-poll-1' } });
+
+    const msgId = await adapter.sendGroupMessage(WHITELISTED_GROUP, 'hello', {
+      quotedKey: {
+        remoteJid: WHITELISTED_GROUP,
+        id: 'vid-1',
+        fromMe: false,
+        participant: '6280000000055:2@s.whatsapp.net',
+      },
+    });
+    const pollId = await adapter.sendGroupPoll(WHITELISTED_GROUP, {
+      name: 'Vote?',
+      values: ['Keluarkan', 'Pertahankan'],
+      selectableCount: 1,
+      messageSecret: new Uint8Array(32).fill(7),
+    });
+
+    expect(msgId).toBe('sent-msg-1');
+    expect(pollId).toBe('sent-poll-1');
+
+    // Echoes of botSentIds must never re-enter onGroupMessage (I3).
+    await adapter.handleUpsertMessage({
+      key: { remoteJid: WHITELISTED_GROUP, id: 'sent-msg-1', fromMe: true },
+      message: { conversation: 'hello' },
+    });
+    await adapter.handleUpsertMessage({
+      key: { remoteJid: WHITELISTED_GROUP, id: 'sent-poll-1', fromMe: true },
+      message: { conversation: 'poll echo' },
+    });
+    expect(onGroupMessage).not.toHaveBeenCalled();
+  });
+
+  it('enforces I2 defense-in-depth with LID/PN matching in removeGroupParticipant', async () => {
+    const adapter = new WhatsAppGroupAdapter({
+      authDir: './data/test-auth',
+      whitelistedGroupJids: [WHITELISTED_GROUP],
+      logger: pino({ level: 'silent' }),
+    });
+    const sock = createMockSocket();
+    sock.groupMetadata.mockResolvedValue({
+      id: WHITELISTED_GROUP,
+      owner: '6280000000001@s.whatsapp.net',
+      ownerPn: '6280000000001@s.whatsapp.net',
+      participants: [
+        {
+          id: '111222@lid',
+          lid: '111222@lid',
+          phoneNumber: '6280000000002@s.whatsapp.net',
+          admin: 'admin',
+        },
+        {
+          id: '333444@lid',
+          lid: '333444@lid',
+          phoneNumber: '6280000000055@s.whatsapp.net',
+          admin: null,
+        },
+      ],
+    });
+    adapter.attachSocketForTest(sock, [OWN_PN]);
+
+    // I1: non-whitelisted group rejected.
+    await expect(
+      adapter.removeGroupParticipant(OTHER_GROUP, '6280000000055@s.whatsapp.net')
+    ).rejects.toThrow(/whitelisted/);
+
+    // I2: bot self rejected.
+    await expect(
+      adapter.removeGroupParticipant(WHITELISTED_GROUP, OWN_PN)
+    ).rejects.toThrow(/bot self/);
+
+    // I2: owner rejected.
+    await expect(
+      adapter.removeGroupParticipant(WHITELISTED_GROUP, '6280000000001@s.whatsapp.net')
+    ).rejects.toThrow(/owner or admin/);
+
+    // I2: admin matched via phoneNumber/LID alias rejected.
+    await expect(
+      adapter.removeGroupParticipant(WHITELISTED_GROUP, '6280000000002@s.whatsapp.net')
+    ).rejects.toThrow(/owner or admin/);
+    await expect(
+      adapter.removeGroupParticipant(WHITELISTED_GROUP, '111222:4@lid')
+    ).rejects.toThrow(/owner or admin/);
+
+    // Absent member returns already_left.
+    expect(
+      await adapter.removeGroupParticipant(WHITELISTED_GROUP, '6280000000099@s.whatsapp.net')
+    ).toBe('already_left');
+    expect(sock.groupParticipantsUpdate).not.toHaveBeenCalled();
+
+    // Regular member matched by PN removes using fresh participant.id (LID).
+    expect(
+      await adapter.removeGroupParticipant(WHITELISTED_GROUP, '6280000000055@s.whatsapp.net')
+    ).toBe('removed');
+    expect(sock.groupParticipantsUpdate).toHaveBeenCalledWith(
+      WHITELISTED_GROUP,
+      ['333444@lid'],
+      'remove'
+    );
+  });
+
+  it('wires makeWASocket getMessage to getPollMessageSecret for whitelisted groups only', async () => {
+    const secret = new Uint8Array(32).fill(42);
+    const getPollMessageSecret = vi.fn().mockResolvedValue(secret);
+    const mockSock = {
+      ev: { on: vi.fn() },
+      ws: { on: vi.fn() },
+      end: vi.fn(),
+      user: { id: OWN_PN },
+      authState: { creds: { me: { id: OWN_PN } } },
+    };
+
+    baileysMocks.makeWASocket.mockReturnValue(mockSock as never);
+    baileysMocks.useMultiFileAuthState.mockResolvedValue({
+      state: { creds: {}, keys: {} },
+      saveCreds: vi.fn(),
+    } as never);
+    baileysMocks.fetchLatestBaileysVersion.mockResolvedValue({
+      version: [2, 3000, 1],
+      isLatest: true,
+    } as never);
+
+    try {
+      const adapter = new WhatsAppGroupAdapter({
+        authDir: '/tmp/heimdall-test-auth-secret',
+        whitelistedGroupJids: [WHITELISTED_GROUP],
+        logger: pino({ level: 'silent' }),
+      });
+      adapter.setHandlers({ getPollMessageSecret });
+      await adapter.start();
+
+      const socketConfig = baileysMocks.makeWASocket.mock.calls[0]?.[0];
+      expect(socketConfig?.getMessage).toBeDefined();
+
+      // Non-whitelisted group returns undefined without calling repo.
+      const otherResult = await socketConfig!.getMessage!({
+        remoteJid: OTHER_GROUP,
+        id: 'poll-1',
+        fromMe: true,
+      });
+      expect(otherResult).toBeUndefined();
+      expect(getPollMessageSecret).not.toHaveBeenCalled();
+
+      // Whitelisted group returns messageContextInfo.messageSecret.
+      const result = await socketConfig!.getMessage!({
+        remoteJid: WHITELISTED_GROUP,
+        id: 'poll-1',
+        fromMe: true,
+      });
+      expect(getPollMessageSecret).toHaveBeenCalledWith('poll-1');
+      expect(result).toEqual({ messageContextInfo: { messageSecret: secret } });
+
+      await adapter.stop();
+    } finally {
+      baileysMocks.makeWASocket.mockReset();
+      baileysMocks.useMultiFileAuthState.mockReset();
+      baileysMocks.fetchLatestBaileysVersion.mockReset();
+    }
   });
 });
