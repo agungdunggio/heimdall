@@ -17,7 +17,7 @@ import {
 } from './notifications/telegram.js';
 
 export const APP_NAME = 'heimdall';
-export const APP_VERSION = '0.1.0';
+export const APP_VERSION = '0.1.1';
 
 export function getBootstrapBanner(): string {
   return `${APP_NAME} v${APP_VERSION} bootstrapped`;
