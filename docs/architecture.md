@@ -11,9 +11,9 @@ src/
 │   ├── groups.ts        # Zod whitelist schema for config/groups.json (enforces exemptAdmins=true)
 │   └── logger.ts        # Pino logger with secret, JID, and message text redaction
 ├── db/
-│   ├── schema.ts        # Drizzle SQLite tables (groups, moderation_events, member_strikes, guard_state)
+│   ├── schema.ts        # Drizzle SQLite tables (groups, moderation_events, member_strikes, guard_state, kick_polls, kick_poll_votes)
 │   ├── index.ts         # @libsql/client init with PRAGMA foreign_keys = ON
-│   └── repository.ts    # Atomic idempotent moderation event & strike persistence
+│   └── repository.ts    # Atomic idempotent moderation event, strike & kick-poll persistence
 ├── channels/
 │   ├── types.ts         # Channel contract & privacy-safe InspectedPayload types
 │   └── whatsapp/
@@ -22,8 +22,10 @@ src/
 │       └── client.ts    # Baileys v7 adapter (I1 gate, CB:message View Once, admin cache, revoke)
 ├── core/
 │   ├── policy.ts        # Pure deterministic policy engine (I1–I4) + SlidingWindowRateLimiter
+│   ├── kick-poll.ts     # Pure community kick-poll trigger, vote & outcome evaluator
+│   ├── kick-poll-service.ts # Orchestrates kick-poll lifecycle, timers, recovery & enforcement
 │   ├── control.ts       # Note-to-Self !guard command handler
-│   └── orchestrator.ts  # Coordinates inspection, policy, delete, DB logging, and owner alerts
+│   └── orchestrator.ts  # Coordinates inspection, policy, delete, kick-poll, DB logging & alerts
 ├── notifications/
 │   └── telegram.ts      # Token-redacted TelegramAlertNotifier + CompositeOwnerAlertNotifier
 └── index.ts             # App wiring & graceful SIGINT/SIGTERM shutdown
@@ -71,6 +73,8 @@ sequenceDiagram
 erDiagram
     groups ||--o{ moderation_events : "has"
     groups ||--o{ member_strikes : "tracks"
+    groups ||--o{ kick_polls : "hosts"
+    kick_polls ||--o{ kick_poll_votes : "collects"
 
     groups {
         text id PK
@@ -108,6 +112,33 @@ erDiagram
     guard_state {
         text key PK
         text value
+        integer updated_at
+    }
+
+    kick_polls {
+        text id PK
+        text group_id FK
+        text group_jid
+        text target_jid
+        text target_aliases_json
+        text target_message_id
+        text target_message_participant
+        text poll_message_secret_b64
+        text kick_option_hash
+        text keep_option_hash
+        text status
+        integer kick_votes
+        integer keep_votes
+        integer expires_at
+        integer created_at
+        integer resolved_at
+    }
+
+    kick_poll_votes {
+        text poll_id FK
+        text voter_jid
+        text choice
+        integer sender_timestamp_ms
         integer updated_at
     }
 ```

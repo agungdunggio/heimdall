@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2027-01-01
+
+### Changed
+- Polished GitHub repository presentation and v0.1.0 documentation (`#14`, `#15`): added rounded-square Heimdall icon (`docs/assets/icon.png`), dark-slate system architecture diagram (`docs/assets/architecture.svg`), GitHub release badge, Community Kick-Poll & formal-verification summaries in bilingual `README.md` / `README.id.md`, and synced `kick_polls`/`kick_poll_votes` module tree and ERD in `docs/architecture.md`.
+
 ## [0.1.0] - 2026-12-31
 
 ### Added
